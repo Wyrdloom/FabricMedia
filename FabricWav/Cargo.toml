@@ -3,9 +3,9 @@ name = "fabric_wav"
 version = "0.1.0"
 license.workspace = true
 edition = "2024"
-description = "Fabric Media's WAV (RIFF WAVE) decoder"
+description = "Fabric Media's WAV (RIFF WAVE) decoder: PCM and floating point samples."
 repository = "https://github.com/Wyrdloom/FabricMedia"
-keywords = ["PCM and floating point samples.:wav", "riff", "decoder", "audio"]
+keywords = ["wav", "riff", "decoder", "audio"]
 categories = ["multimedia::audio"]
 
 [lib]

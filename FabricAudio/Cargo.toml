@@ -3,9 +3,9 @@ name = "fabric_audio"
 version = "0.1.0"
 license.workspace = true
 edition = "2024"
-description = "Fabric Media's Audio output on each OS"
+description = "Fabric Media's audio output on each OS: ALSA (and PipeWire or PulseAudio through it) on Linux, WASAPI on Windows, Core Audio on macOS, and a player."
 repository = "https://github.com/Wyrdloom/FabricMedia"
-keywords = ["ALSA (and PipeWire or PulseAudio through it) on Linux.:audio", "output", "alsa", "playback"]
+keywords = ["audio", "output", "alsa", "playback"]
 categories = ["multimedia::audio"]
 
 [lib]

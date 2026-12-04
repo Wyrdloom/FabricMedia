@@ -288,6 +288,48 @@ mod tests {
         assert_eq!(crate::decode_audio(&webm_bytes).unwrap().sample_rate, 48_000);
     }
 
+    /// Every frame as the stream decodes straight through, as Playback should give it.
+    fn straight_through(video: &Video) -> Vec<Option<Vec<u8>>> {
+        let mut decoder = Decoder::new(video);
+        video.frames.iter().map(|f| decoder.decode(&f.data).map(|(_, _, rgba)| rgba)).collect()
+    }
+
+    fn media(path: &str) -> Vec<u8> {
+        std::fs::read(format!("{}/{path}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    }
+
+    /// VP9 and AV1 play as VP8 does: each moment's frame, forward, back and after a jump, as decoding the stream
+    /// straight through gives it; and the same stream in WebM and MP4 reads to the same frames, its key frames marked.
+    #[test]
+    fn vp9_and_av1_play_from_ivf_webm_and_mp4() {
+        for (name, codec) in [("vp9", Codec::Vp9), ("av1", Codec::Av1)] {
+            let dir = if codec == Codec::Vp9 { "FabricVp9" } else { "FabricAv1" };
+            let video = Arc::new(read_video(&media(&format!("{dir}/tests/fixtures/inter.ivf"))).unwrap());
+            assert_eq!(video.codec, codec);
+            let expected = straight_through(&video);
+            let shown: Vec<usize> = (0..video.frames.len()).filter(|i| expected[*i].is_some()).collect();
+            assert!(shown.len() > 3, "{name}: {} frames shown", shown.len());
+            let mut playback = Playback::new(video.clone());
+            for &n in &shown {
+                assert!(playback.frame_at(video.frames[n].time).map(|s| s.rgba.clone()).as_ref() == expected[n].as_ref(), "{name} frame {n}");
+            }
+            let (first, last) = (shown[0], *shown.last().unwrap());
+            assert!(playback.frame_at(video.frames[first].time).map(|s| s.rgba.clone()).as_ref() == expected[first].as_ref(), "{name}: back to the start");
+            assert!(playback.frame_at(video.frames[last].time).map(|s| s.rgba.clone()).as_ref() == expected[last].as_ref(), "{name}: a jump to the end");
+            for container in [format!("FabricMatroska/tests/fixtures/{name}.webm"), format!("FabricMp4/tests/fixtures/{name}.mp4")] {
+                let other = read_video(&media(&container)).unwrap_or_else(|e| panic!("{container}: {e}"));
+                assert_eq!((other.codec, other.width, other.height), (codec, video.width, video.height), "{container}");
+                assert_eq!(other.frames.len(), video.frames.len(), "{container}");
+                // (VP9's frames are the same bytes; AV1's lose their temporal delimiters, which these containers drop)
+                if codec == Codec::Vp9 {
+                    assert!(other.frames.iter().zip(&video.frames).all(|(a, b)| a.data == b.data), "{container}: its frames' bytes");
+                }
+                assert!(other.frames[0].key, "{container}: starts on a key frame");
+                assert!(straight_through(&other) == expected, "{container}: its pictures");
+            }
+        }
+    }
+
     #[test]
     fn other_formats_are_refused_with_a_reason() {
         assert!(read_video(b"RIFF....").unwrap_err().contains("can't be played"));

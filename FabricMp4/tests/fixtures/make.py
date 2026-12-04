@@ -19,3 +19,9 @@ subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", "../
 
 # Opus copied in, from FabricOpus's fixture (run its make.py first)
 subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", "../../../FabricOpus/tests/fixtures/celt_stereo.opus", "-c:a", "copy", "opus.mp4"], check=True)
+
+# Vp9 copied in, from FabricVp9's fixture (run its make.py first)
+subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", "../../../FabricVp9/tests/fixtures/inter.ivf", "-c", "copy", "vp9.mp4"], check=True)
+
+# Av1 copied in, from FabricAv1's fixture (run its make.py first)
+subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", "../../../FabricAv1/tests/fixtures/inter.ivf", "-c", "copy", "av1.mp4"], check=True)

@@ -43,6 +43,9 @@ pub use fabric_wav;
 #[cfg(any(feature = "vp8", feature = "vp9", feature = "av1"))]
 pub mod video;
 
+/// What [`decode_audio`] says of a file with no sound at all (a video without a sound track).
+pub const NO_SOUND: &str = "This file has no sound.";
+
 /// Decoded sound: its rate, its channels, and its samples interleaved (one of each channel in turn, from -1 to 1).
 #[derive(Clone, Debug, PartialEq)]
 pub struct Audio {
@@ -93,7 +96,7 @@ pub fn decode_audio(bytes: &[u8]) -> Result<Audio, String> {
     #[cfg(feature = "mp4")]
     if bytes.get(4..8).is_some_and(|b| b == b"ftyp" || b == b"moov") {
         let movie = fabric_mp4::read(bytes).map_err(|e| e.to_string())?;
-        let track = movie.first(fabric_mp4::Kind::Audio).ok_or("This file has no sound.")?;
+        let track = movie.first(fabric_mp4::Kind::Audio).ok_or(NO_SOUND)?;
         #[cfg(feature = "flac")]
         if let Some(native) = fabric_mp4::flac_stream(bytes, track) {
             return fabric_flac::decode(&native).map(|a| Audio { sample_rate: a.sample_rate, channels: a.channels, samples: a.samples }).map_err(|e| e.to_string());
@@ -125,7 +128,7 @@ pub fn decode_audio(bytes: &[u8]) -> Result<Audio, String> {
     #[cfg(feature = "matroska")]
     if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         let file = fabric_matroska::read(bytes).map_err(|e| e.to_string())?;
-        let track = file.first(fabric_matroska::Kind::Audio).ok_or("This file has no sound.")?;
+        let track = file.first(fabric_matroska::Kind::Audio).ok_or(NO_SOUND)?;
         let audio = match track.codec.as_str() {
             #[cfg(feature = "flac")]
             "A_FLAC" => {

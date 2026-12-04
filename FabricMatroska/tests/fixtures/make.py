@@ -25,3 +25,9 @@ subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", "../
 
 # VP8 with Opus in WebM, from FabricVp8's and FabricOpus's fixtures (run their make.py first)
 subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", "../../../FabricVp8/tests/fixtures/inter.ivf", "-i", "../../../FabricOpus/tests/fixtures/celt_stereo.opus", "-c", "copy", "vp8.webm"], check=True)
+
+# Vp9 copied in, from FabricVp9's fixture (run its make.py first)
+subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", "../../../FabricVp9/tests/fixtures/inter.ivf", "-c", "copy", "vp9.webm"], check=True)
+
+# Av1 copied in, from FabricAv1's fixture (run its make.py first)
+subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", "../../../FabricAv1/tests/fixtures/inter.ivf", "-c", "copy", "av1.webm"], check=True)

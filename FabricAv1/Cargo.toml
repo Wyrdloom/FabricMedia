@@ -1,0 +1,15 @@
+[package]
+name = "fabric_av1"
+version = "0.1.0"
+license.workspace = true
+edition = "2024"
+description = "Fabric Media's AV1 decoder, ported to safe Rust: AV1 main and high profiles to YUV pictures."
+repository = "https://github.com/Wyrdloom/FabricMedia"
+keywords = ["av1", "video", "decoder", "webm"]
+categories = ["multimedia::video"]
+# The table generator reads the AV1 specification's text, which isn't part of the crate
+exclude = ["gen_tables.py", "tests/fixtures/"]
+
+[lib]
+name = "fabric_av1"
+path = "src/lib.rs"

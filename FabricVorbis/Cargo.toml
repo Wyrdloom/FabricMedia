@@ -1,0 +1,19 @@
+[package]
+name = "fabric_vorbis"
+version = "0.1.0"
+license.workspace = true
+edition = "2024"
+description = "Fabric Media's Vorbis decoder, in Rust with no dependencies."
+repository = "https://github.com/Wyrdloom/FabricMedia"
+keywords = ["vorbis", "ogg", "decoder", "audio"]
+categories = ["multimedia::audio"]
+
+# Test fixtures and the scripts that write them or the tables, which the crate doesn't need
+exclude = ["tests/fixtures/"]
+
+[lib]
+name = "fabric_vorbis"
+path = "src/lib.rs"
+
+[dev-dependencies]
+fabric_ogg = { workspace = true }

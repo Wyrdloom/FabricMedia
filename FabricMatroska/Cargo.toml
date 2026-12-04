@@ -1,0 +1,20 @@
+[package]
+name = "fabric_matroska"
+version = "0.1.0"
+license.workspace = true
+edition = "2024"
+description = "Fabric Media's Matroska and WebM reader: tracks, their codecs, and their frames in order."
+repository = "https://github.com/Wyrdloom/FabricMedia"
+keywords = ["matroska", "webm", "mkv", "container", "demuxer"]
+categories = ["multimedia"]
+
+# Test fixtures and the scripts that write them or the tables, which the crate doesn't need
+exclude = ["tests/fixtures/"]
+
+[lib]
+name = "fabric_matroska"
+path = "src/lib.rs"
+
+[dev-dependencies]
+fabric_flac = { workspace = true }
+fabric_vorbis = { workspace = true }

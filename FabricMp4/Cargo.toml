@@ -1,0 +1,19 @@
+[package]
+name = "fabric_mp4"
+version = "0.1.0"
+license.workspace = true
+edition = "2024"
+description = "Fabric Media's MP4 and QuickTime (MOV) reader: tracks, their codecs, and each sample's place and time."
+repository = "https://github.com/Wyrdloom/FabricMedia"
+keywords = ["mp4", "mov", "container", "demuxer", "isobmff"]
+categories = ["multimedia"]
+
+# Test fixtures and the scripts that write them or the tables, which the crate doesn't need
+exclude = ["tests/fixtures/"]
+
+[lib]
+name = "fabric_mp4"
+path = "src/lib.rs"
+
+[dev-dependencies]
+fabric_flac = { workspace = true }

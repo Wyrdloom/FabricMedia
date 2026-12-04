@@ -1,0 +1,15 @@
+[package]
+name = "fabric_vp8"
+version = "0.1.0"
+license.workspace = true
+edition = "2024"
+description = "Fabric Media's VP8 decoder (RFC 6386), ported to safe Rust: key and inter frames to YUV 4:2:0 pictures."
+repository = "https://github.com/Wyrdloom/FabricMedia"
+keywords = ["vp8", "video", "decoder", "webm"]
+categories = ["multimedia::video"]
+# The table generator reads RFC 6386's text, which isn't part of the crate
+exclude = ["gen_tables.py", "tests/fixtures/"]
+
+[lib]
+name = "fabric_vp8"
+path = "src/lib.rs"

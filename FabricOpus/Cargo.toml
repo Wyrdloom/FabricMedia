@@ -1,0 +1,18 @@
+[package]
+name = "fabric_opus"
+version = "0.1.0"
+license.workspace = true
+edition = "2024"
+description = "Fabric Media's Opus decoder (RFC 6716 with RFC 8251's fixes): SILK, CELT and hybrid, ported to safe Rust."
+repository = "https://github.com/Wyrdloom/FabricMedia"
+keywords = ["opus", "audio", "decoder"]
+categories = ["multimedia::audio"]
+# The table generator reads the reference implementation's source, which isn't part of the crate
+exclude = ["gen_tables.py", "tests/fixtures/"]
+
+[lib]
+name = "fabric_opus"
+path = "src/lib.rs"
+
+[dev-dependencies]
+fabric_ogg = { workspace = true }

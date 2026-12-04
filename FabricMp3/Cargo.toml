@@ -1,0 +1,15 @@
+[package]
+name = "fabric_mp3"
+version = "0.1.0"
+license.workspace = true
+edition = "2024"
+description = "Fabric Media's MP3 decoder: MPEG-1, 2 and 2.5 audio, Layers I, II and III, ported from minimp3 to safe Rust."
+repository = "https://github.com/Wyrdloom/FabricMedia"
+keywords = ["mp3", "mpeg", "audio", "decoder"]
+categories = ["multimedia::audio"]
+# The table generator reads minimp3's source, which isn't part of the crate
+exclude = ["gen_tables.py", "tests/fixtures/"]
+
+[lib]
+name = "fabric_mp3"
+path = "src/lib.rs"

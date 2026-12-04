@@ -1,0 +1,10 @@
+# Fabric Media
+
+Audio and video made in-house for Fabric apps (Task Proxy, Faryn), with no outside crates: WAV, FLAC, Vorbis, MP3 and Opus decoders, a VP8 video decoder with playback,
+the Ogg, MP4/MOV and Matroska/WebM containers, and audio output with a player so far, each a crate of its own behind a feature of `fabric_media`.
+
+Fabric Media's docs live in [Task Proxy](https://www.taskproxy.com), as pages in this repository's `.taskproxy/` folder:
+[Fabric Media](.taskproxy/pages/46f82082-2a27-4dad-9d65-5cb8e80a385f.md), [Tasks](.taskproxy/pages/3c1de7ec-5e67-40de-be53-ae49e36111a1.md) and
+[Publish](.taskproxy/pages/5c145a3c-728d-4876-890d-978090b7072b.md) (its crates go to crates.io; `PowerShell/Publish.ps1` runs before each commit).
+
+Licensed under the MIT license or the Apache License 2.0, at your option.

@@ -1,0 +1,76 @@
+[package]
+name = "fabric_media"
+version = "0.1.0"
+license = "MIT OR Apache-2.0"
+edition = "2024"
+description = "Audio and video made in-house: containers, decoders, audio output and playback, for Fabric apps."
+repository = "https://github.com/Wyrdloom/FabricMedia"
+keywords = ["audio", "video", "decoder", "playback", "media"]
+categories = ["multimedia"]
+# Task Proxy pages for working on Fabric Media, not part of the crate
+exclude = [".taskproxy/", "PowerShell/"]
+
+[workspace]
+# Fabric Media and the crates it's made of, each in its own folder, as Fabric UI's are.
+members = [".", "FabricWav", "FabricFlac", "FabricOgg", "FabricVorbis", "FabricAudio", "FabricMp4", "FabricMatroska", "FabricMp3", "FabricOpus", "FabricVp8", "FabricVp9", "FabricAv1"]
+resolver = "3"
+
+[workspace.package]
+license = "MIT OR Apache-2.0"
+
+# Each crate has its own version, in its own Cargo.toml, so a change to one publishes only it. The crates depend on
+# each other here: by path in this workspace, and once published, at least at the version below.
+[workspace.dependencies]
+fabric_audio = { path = "FabricAudio", version = "0.1.0" }
+fabric_flac = { path = "FabricFlac", version = "0.1.0" }
+fabric_matroska = { path = "FabricMatroska", version = "0.1.0" }
+fabric_mp3 = { path = "FabricMp3", version = "0.1.0" }
+fabric_mp4 = { path = "FabricMp4", version = "0.1.0" }
+fabric_opus = { path = "FabricOpus", version = "0.1.0" }
+fabric_vp8 = { path = "FabricVp8", version = "0.1.0" }
+fabric_vp9 = { path = "FabricVp9", version = "0.1.0" }
+fabric_av1 = { path = "FabricAv1", version = "0.1.0" }
+fabric_ogg = { path = "FabricOgg", version = "0.1.0" }
+fabric_vorbis = { path = "FabricVorbis", version = "0.1.0" }
+fabric_wav = { path = "FabricWav", version = "0.1.0" }
+
+[lib]
+name = "fabric_media"
+path = "src/lib.rs"
+
+[features]
+default = ["wav", "flac", "ogg", "vorbis", "opus", "mp3", "mp4", "matroska", "vp8", "vp9", "av1", "output"]
+# Decoders, each its own crate
+wav = ["dep:fabric_wav"]
+flac = ["dep:fabric_flac"]
+# The Ogg container (FLAC and Vorbis in Ogg; Opus to come)
+ogg = ["dep:fabric_ogg"]
+# Vorbis (in Ogg, or Matroska and WebM)
+vorbis = ["ogg", "dep:fabric_vorbis"]
+# Video, each its own crate, in WebM, Matroska, MP4 or IVF, played with [`video`]
+vp8 = ["dep:fabric_vp8"]
+vp9 = ["dep:fabric_vp9"]
+av1 = ["dep:fabric_av1"]
+# Opus (in Ogg, MP4, Matroska and WebM)
+opus = ["dep:fabric_opus"]
+# MP3 (and MPEG audio Layers I and II)
+mp3 = ["dep:fabric_mp3"]
+# Containers: MP4 and QuickTime (MOV), Matroska and WebM
+mp4 = ["dep:fabric_mp4"]
+matroska = ["dep:fabric_matroska"]
+# Playing sound on this computer's speakers
+output = ["dep:fabric_audio"]
+
+[dependencies]
+fabric_audio = { workspace = true, optional = true }
+fabric_flac = { workspace = true, optional = true }
+fabric_matroska = { workspace = true, optional = true }
+fabric_mp3 = { workspace = true, optional = true }
+fabric_mp4 = { workspace = true, optional = true }
+fabric_ogg = { workspace = true, optional = true }
+fabric_opus = { workspace = true, optional = true }
+fabric_vorbis = { workspace = true, optional = true }
+fabric_vp8 = { workspace = true, optional = true }
+fabric_vp9 = { workspace = true, optional = true }
+fabric_av1 = { workspace = true, optional = true }
+fabric_wav = { workspace = true, optional = true }

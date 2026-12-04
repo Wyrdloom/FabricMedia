@@ -1,0 +1,15 @@
+[package]
+name = "fabric_vp9"
+version = "0.1.0"
+license.workspace = true
+edition = "2024"
+description = "Fabric Media's VP9 decoder, ported to safe Rust: profiles 0 to 3 to YUV pictures."
+repository = "https://github.com/Wyrdloom/FabricMedia"
+keywords = ["vp9", "video", "decoder", "webm"]
+categories = ["multimedia::video"]
+# The table generator reads the specification's text, which isn't part of the crate
+exclude = ["gen_tables.py", "tests/fixtures/"]
+
+[lib]
+name = "fabric_vp9"
+path = "src/lib.rs"

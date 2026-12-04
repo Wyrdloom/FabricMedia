@@ -1,0 +1,19 @@
+[package]
+name = "fabric_ogg"
+version = "0.1.0"
+license.workspace = true
+edition = "2024"
+description = "Fabric Media's Ogg container reader: pages checked by their CRCs, packets put back together per stream."
+repository = "https://github.com/Wyrdloom/FabricMedia"
+keywords = ["ogg", "container", "demuxer", "audio"]
+categories = ["multimedia::audio"]
+
+# Test fixtures and the scripts that write them or the tables, which the crate doesn't need
+exclude = ["tests/fixtures/"]
+
+[lib]
+name = "fabric_ogg"
+path = "src/lib.rs"
+
+[dev-dependencies]
+fabric_flac = { workspace = true }

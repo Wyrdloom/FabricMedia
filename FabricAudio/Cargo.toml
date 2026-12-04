@@ -1,0 +1,13 @@
+[package]
+name = "fabric_audio"
+version = "0.1.0"
+license.workspace = true
+edition = "2024"
+description = "Fabric Media's Audio output on each OS"
+repository = "https://github.com/Wyrdloom/FabricMedia"
+keywords = ["ALSA (and PipeWire or PulseAudio through it) on Linux.:audio", "output", "alsa", "playback"]
+categories = ["multimedia::audio"]
+
+[lib]
+name = "fabric_audio"
+path = "src/lib.rs"

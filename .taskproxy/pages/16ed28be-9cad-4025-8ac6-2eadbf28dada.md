@@ -1,0 +1,22 @@
+<webui-data data-page-title="Review" data-page-subtitle="Finished work waiting to be checked"></webui-data>
+
+# Review
+
+<webui-page-segment>
+
+Work that's done in the code but still needs checking by hand, on another computer, or a step only Erik can take. Once it's checked, take it off this page; if it isn't right, move it back to the [Tasks](/3c1de7ec-5e67-40de-be53-ae49e36111a1) page with what was found.
+
+</webui-page-segment>
+
+<webui-page-segment>
+
+## Check audio output on Windows and macOS
+
+`fabric_audio` plays through WASAPI on Windows and Core Audio's AudioQueue on macOS: both compile (checked from Linux with `cargo clippy -p fabric_audio --target x86_64-pc-windows-msvc` and `--target aarch64-apple-darwin`), but haven't played sound yet. On each, run the crate's tests, and play a file to hear it:
+
+```pwsh
+cargo test -p fabric_audio
+cargo run --example play -- FabricFlac/tests/fixtures/stereo16_lpc.flac
+```
+
+</webui-page-segment>

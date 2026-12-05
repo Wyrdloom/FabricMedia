@@ -12,6 +12,12 @@
     "children": null
   },
   {
+    "name": "Review",
+    "icon": "clipboard-check",
+    "url": "/16ed28be-9cad-4025-8ac6-2eadbf28dada",
+    "children": null
+  },
+  {
     "name": "Publish",
     "icon": "package",
     "url": "/5c145a3c-728d-4876-890d-978090b7072b",

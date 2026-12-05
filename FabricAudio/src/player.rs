@@ -316,23 +316,31 @@ mod tests {
 
     #[test]
     fn pausing_holds_it_where_it_is_and_stopping_goes_back_to_the_start() {
-        // (Room for 64 pieces, so the thread runs on without the test; the sound is longer than they hold, so it can't
-        // reach its end before the pause)
-        let (p, pieces) = player(64);
+        // (Room for 2 pieces: the thread blocks writing once they're full, and acts on a command only between pieces,
+        // so the test takes them while it waits, as a sound card would)
+        let (p, pieces) = player(2);
+        let take = || while pieces.try_recv().is_ok() {};
         p.play(Arc::new(vec![0.1; 100 * PIECE * 2]));
-        until(&p, |p| handled(p) == 1 && p.position() > 0);
+        // Paused once the sink is full and the thread waits to write the third piece, which it must finish first
+        until(&p, |p| handled(p) == 1 && p.position() == 2 * PIECE as u64);
         p.pause();
         assert_eq!(p.state(), State::Paused);
-        until(&p, |p| handled(p) == 2);
+        until(&p, |p| {
+            take();
+            handled(p) == 2
+        });
         // Paused: the thread writes nothing more, whatever it acts on
-        while pieces.try_recv().is_ok() {}
+        take();
         let held = p.position();
         p.seek(held);
         until(&p, |p| handled(p) == 3);
         assert!(pieces.try_recv().is_err(), "nothing plays while paused");
         assert_eq!(p.position(), held);
         p.resume();
-        until(&p, |p| p.position() > held);
+        until(&p, |p| {
+            take();
+            p.position() > held
+        });
         p.stop();
         assert_eq!((p.state(), p.position()), (State::Stopped, 0));
     }

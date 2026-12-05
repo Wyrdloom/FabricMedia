@@ -25,3 +25,9 @@ subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", "../
 
 # Av1 copied in, from FabricAv1's fixture (run its make.py first)
 subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", "../../../FabricAv1/tests/fixtures/inter.ivf", "-c", "copy", "av1.mp4"], check=True)
+
+# The same VP9 and Opus fragmented, as streaming and recording write them: a fragment from each key frame, an empty
+# movie, offsets from each fragment
+for name in ["vp9", "opus"]:
+    subprocess.run(["ffmpeg", "-hide_banner", "-loglevel", "error", "-y", "-i", f"{name}.mp4", "-c", "copy",
+                    "-movflags", "frag_keyframe+empty_moov+default_base_moof", "-frag_duration", "200000", f"{name}_fragmented.mp4"], check=True)

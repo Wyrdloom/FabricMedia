@@ -1,7 +1,8 @@
 //! MP4 and QuickTime (MOV) files (ISO base media, ISO/IEC 14496-12) read into their tracks: each track's kind, codec
 //! and codec configuration, its timescale, and every sample's place in the file, size, time and whether it's a sync
 //! sample, from the sample tables (`stts`, `ctts`, `stsc`, `stsz`/`stz2`, `stco`/`co64`, `stss`). What a sample holds
-//! is its codec's (FLAC, AAC, Opus, H.264, ...). Fragmented files (`moof`) aren't read yet.
+//! is its codec's (FLAC, AAC, Opus, H.264, ...). A fragmented file's samples (in `moof` boxes after the movie, as
+//! streaming and recording write them, with `mvex`'s defaults) follow those of the tables.
 
 use std::fmt;
 
@@ -10,7 +11,7 @@ use std::fmt;
 pub enum Mp4Error {
     /// No `ftyp`, `moov` or other top-level box at its start.
     NotMp4,
-    /// The file has no `moov` (it's fragmented, or cut off before it).
+    /// The file has no `moov` (it's cut off before it, or one segment of a stream).
     NoMovie,
     /// A box runs past its parent, or a table holds more than its box.
     Corrupt(&'static str),
@@ -20,7 +21,7 @@ impl fmt::Display for Mp4Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Mp4Error::NotMp4 => write!(f, "This isn't an MP4 or QuickTime file."),
-            Mp4Error::NoMovie => write!(f, "The MP4 file has no movie box (it's fragmented, or cut off)."),
+            Mp4Error::NoMovie => write!(f, "The MP4 file has no movie box (it's cut off, or one segment of a stream)."),
             Mp4Error::Corrupt(what) => write!(f, "The MP4 file is damaged: {what}."),
         }
     }
@@ -104,6 +105,8 @@ impl Movie {
 struct Atom<'a> {
     kind: [u8; 4],
     body: &'a [u8],
+    /// Where the box starts in what it was read from (its header's first byte).
+    at: usize,
 }
 
 /// The boxes in `data`, one after another.
@@ -126,7 +129,7 @@ fn atoms(data: &[u8]) -> Result<Vec<Atom<'_>>> {
         if size < header || size > data.len() - at {
             return Err(Mp4Error::Corrupt("a box runs past its parent"));
         }
-        out.push(Atom { kind, body: &data[at + header..at + size] });
+        out.push(Atom { kind, body: &data[at + header..at + size], at });
         at += size;
     }
     Ok(out)
@@ -190,7 +193,7 @@ impl<'a> Read<'a> {
 /// Reads an MP4 or QuickTime file's tracks.
 pub fn read(data: &[u8]) -> Result<Movie> {
     let top = atoms(data).map_err(|_| Mp4Error::NotMp4)?;
-    let known: [&[u8; 4]; 8] = [b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot", b"uuid"];
+    let known: [&[u8; 4]; 10] = [b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot", b"uuid", b"styp", b"sidx"];
     if top.first().is_none_or(|a| !known.contains(&&a.kind)) {
         return Err(Mp4Error::NotMp4);
     }
@@ -211,7 +214,113 @@ pub fn read(data: &[u8]) -> Result<Movie> {
             tracks.push(track);
         }
     }
+    // A fragmented file's samples, in its movie fragments
+    let defaults = match child(moov, b"mvex")? {
+        Some(mvex) => atoms(mvex)?.into_iter().filter(|a| &a.kind == b"trex").map(|a| trex(a.body)).collect::<Result<Vec<_>>>()?,
+        None => Vec::new(),
+    };
+    for moof in top.iter().filter(|a| &a.kind == b"moof") {
+        fragment(moof, &defaults, &mut tracks)?;
+    }
+    for track in &mut tracks {
+        let end = track.samples.last().map_or(0, |s| s.time + u64::from(s.duration));
+        track.duration = track.duration.max(end);
+    }
+    let duration = tracks.iter().map(|t| t.duration * u64::from(timescale) / u64::from(t.timescale.max(1))).fold(duration, u64::max);
     Ok(Movie { brand, timescale, duration, tracks })
+}
+
+/// A track's defaults for its fragments' samples (`trex`): its id, and each sample's duration, size and flags.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+struct Defaults {
+    track: u32,
+    duration: u32,
+    size: u32,
+    flags: u32,
+}
+
+fn trex(body: &[u8]) -> Result<Defaults> {
+    let mut r = Read::new(body);
+    r.version()?;
+    let track = r.u32()?;
+    r.u32()?;
+    Ok(Defaults { track, duration: r.u32()?, size: r.u32()?, flags: r.u32()? })
+}
+
+/// Whether a sample's flags (ISO/IEC 14496-12 8.8.3.1) say decoding can start there: it doesn't depend on others
+/// (`sample_depends_on` 2), or says nothing of that, and it isn't marked a non-sync sample.
+fn flags_sync(flags: u32) -> bool {
+    flags & 0x0001_0000 == 0 && (flags >> 24) & 3 != 1
+}
+
+/// One movie fragment (`moof`, starting at `moof.at` in the file): each track fragment's runs of samples added to
+/// its track, after those it has.
+fn fragment(moof: &Atom<'_>, defaults: &[Defaults], tracks: &mut [Track]) -> Result<()> {
+    let moof_at = moof.at as u64;
+    // (Where the last track fragment's data ended: the next one's starts there, unless it says otherwise)
+    let mut data_end = moof_at;
+    for (index, traf) in atoms(moof.body)?.into_iter().filter(|a| &a.kind == b"traf").enumerate() {
+        let Some(tfhd) = child(traf.body, b"tfhd")? else { continue };
+        let mut r = Read::new(tfhd);
+        r.u8()?;
+        let f = r.bytes(3)?;
+        let tf = u32::from_be_bytes([0, f[0], f[1], f[2]]);
+        let id = r.u32()?;
+        let mut d = defaults.iter().find(|d| d.track == id).copied().unwrap_or_default();
+        let explicit_base = if tf & 0x01 != 0 { Some(r.u64()?) } else { None };
+        if tf & 0x02 != 0 {
+            r.u32()?;
+        }
+        if tf & 0x08 != 0 {
+            d.duration = r.u32()?;
+        }
+        if tf & 0x10 != 0 {
+            d.size = r.u32()?;
+        }
+        if tf & 0x20 != 0 {
+            d.flags = r.u32()?;
+        }
+        // Offsets count from the fragment's own start (default-base-is-moof, or its first track fragment), else from
+        // where the one before's data ended
+        let base = explicit_base.unwrap_or(if tf & 0x0002_0000 != 0 || index == 0 { moof_at } else { data_end });
+        let Some(track) = tracks.iter_mut().find(|t| t.id == id) else { continue };
+        let mut time = track.samples.last().map_or(0, |s| s.time + u64::from(s.duration));
+        if let Some(tfdt) = child(traf.body, b"tfdt")? {
+            let mut r = Read::new(tfdt);
+            time = if r.version()? == 1 { r.u64()? } else { u64::from(r.u32()?) };
+        }
+        let mut next = base;
+        for trun in atoms(traf.body)?.into_iter().filter(|a| &a.kind == b"trun") {
+            let mut r = Read::new(trun.body);
+            let version = r.u8()?;
+            let f = r.bytes(3)?;
+            let rf = u32::from_be_bytes([0, f[0], f[1], f[2]]);
+            let per = [0x100, 0x200, 0x400, 0x800].iter().filter(|bit| rf & **bit != 0).count() * 4;
+            let count = r.count(per)?;
+            if rf & 0x01 != 0 {
+                let offset = i64::from(i32::from_be_bytes(r.u32()?.to_be_bytes()));
+                next = base.checked_add_signed(offset).ok_or(Mp4Error::Corrupt("a run's data is before its file"))?;
+            }
+            let first_flags = if rf & 0x04 != 0 { Some(r.u32()?) } else { None };
+            track.samples.reserve(count);
+            for i in 0..count {
+                let duration = if rf & 0x100 != 0 { r.u32()? } else { d.duration };
+                let size = if rf & 0x200 != 0 { r.u32()? } else { d.size };
+                let flags = if rf & 0x400 != 0 { r.u32()? } else if i == 0 { first_flags.unwrap_or(d.flags) } else { d.flags };
+                let composition = if rf & 0x800 != 0 {
+                    let raw = r.u32()?;
+                    if version == 0 { raw as i32 } else { i32::from_be_bytes(raw.to_be_bytes()) }
+                } else {
+                    0
+                };
+                track.samples.push(Sample { offset: next, size, time, duration, composition, sync: flags_sync(flags) });
+                next += u64::from(size);
+                time += u64::from(duration);
+            }
+        }
+        data_end = next;
+    }
+    Ok(())
 }
 
 /// One `trak`, or `None` when it has no media.
@@ -553,6 +662,49 @@ mod tests {
         assert_eq!(s.iter().map(|s| (s.time, s.duration)).collect::<Vec<_>>(), [(0, 10), (10, 10), (20, 10), (30, 20), (50, 20)]);
         assert_eq!(s.iter().map(|s| s.composition).collect::<Vec<_>>(), [0, 7, 0, -1, 0]);
         assert_eq!(s.iter().map(|s| s.sync).collect::<Vec<_>>(), [true, false, false, true, false]);
+    }
+
+    #[test]
+    fn a_fragmented_files_samples_come_from_its_fragments_with_the_movies_defaults() {
+        // A video track (id 1) with empty tables, its fragments' defaults 10 long, 4 bytes, not sync
+        let stbl = [full(b"stsd", 0, &words(&[0])), full(b"stsz", 0, &words(&[0, 0])), full(b"stco", 0, &words(&[0]))].concat();
+        let minf = atom(b"minf", &atom(b"stbl", &stbl));
+        let mdia = [full(b"mdhd", 0, &words(&[0, 0, 1000, 0, 0])), full(b"hdlr", 0, &[0, 0, 0, 0, b'v', b'i', b'd', b'e']), minf].concat();
+        let trak = [full(b"tkhd", 0, &words(&[0, 0, 1])), atom(b"mdia", &mdia)].concat();
+        let mvex = atom(b"mvex", &full(b"trex", 0, &words(&[1, 1, 10, 4, 0x0101_0000])));
+        let moov = atom(b"moov", &[full(b"mvhd", 0, &words(&[0, 0, 1000, 0])), atom(b"trak", &trak), mvex].concat());
+        let mut file = [atom(b"ftyp", b"isom"), moov].concat();
+        // A fragment: offsets from its own start, a decode time of 100, two samples, the first sync, the second 6
+        // bytes and shown 2 later (version 1: signed)
+        let fragment = |time: u32| {
+            let tfhd = [vec![0, 2, 0, 0], words(&[1])].concat();
+            let trun_body = |offset: u32| [vec![1, 0, 0x0a, 0x05], words(&[2, offset, 0x0200_0000, 4, 0, 6, 2])].concat();
+            let make = |offset: u32| {
+                let traf = [atom(b"tfhd", &tfhd), full(b"tfdt", 0, &words(&[time])), atom(b"trun", &trun_body(offset))].concat();
+                atom(b"moof", &atom(b"traf", &traf))
+            };
+            let moof_len = make(0).len() as u32;
+            [make(moof_len + 8), atom(b"mdat", &[7u8; 10])].concat()
+        };
+        let first_at = file.len() as u64;
+        file.extend(fragment(100));
+        let second_at = file.len() as u64;
+        file.extend(fragment(120));
+        let movie = read(&file).unwrap();
+        let track = movie.first(Kind::Video).unwrap();
+        let moof_len = (second_at - first_at) - 18;
+        let at = |frag: u64, i: u64| frag + moof_len + 8 + i;
+        assert_eq!(
+            track.samples,
+            [
+                Sample { offset: at(first_at, 0), size: 4, time: 100, duration: 10, composition: 0, sync: true },
+                Sample { offset: at(first_at, 4), size: 6, time: 110, duration: 10, composition: 2, sync: false },
+                Sample { offset: at(second_at, 0), size: 4, time: 120, duration: 10, composition: 0, sync: true },
+                Sample { offset: at(second_at, 4), size: 6, time: 130, duration: 10, composition: 2, sync: false },
+            ]
+        );
+        assert_eq!(sample_data(&file, &track.samples[3]), Some(&[7u8; 6][..]));
+        assert_eq!(track.duration, 140);
     }
 
     #[test]

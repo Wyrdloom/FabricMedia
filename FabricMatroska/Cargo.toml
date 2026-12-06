@@ -1,6 +1,6 @@
 [package]
 name = "fabric_matroska"
-version = "0.1.0"
+version = "0.1.1"
 license.workspace = true
 edition = "2024"
 description = "Fabric Media's Matroska and WebM reader: tracks, their codecs, and their frames in order."

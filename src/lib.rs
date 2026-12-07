@@ -67,25 +67,27 @@ pub fn decode_audio(bytes: &[u8]) -> Result<Audio, String> {
     decode_audio_in(bytes, &Codecs::computer())
 }
 
-/// Where the computer's own decoders (`system-codecs`) come from: the computer, or stand-ins in tests, which then
-/// need none installed.
+/// Where the computer's own decoders (`system-codecs`) come from: the computer, or stand-ins in tests (Fabric Media's
+/// and an app's), which then need none installed.
+#[doc(hidden)]
 #[derive(Clone)]
-pub(crate) struct Codecs {
+pub struct Codecs {
     #[cfg(feature = "system-codecs")]
     system: std::sync::Arc<dyn fabric_system_codecs::Decoders>,
 }
 
 impl Codecs {
-    pub(crate) fn computer() -> Codecs {
+    /// The computer's own decoders, which [`decode_audio`], [`video::read_video`] and [`video::Playback::new`] use.
+    pub fn computer() -> Codecs {
         Codecs {
             #[cfg(feature = "system-codecs")]
             system: std::sync::Arc::new(Computer),
         }
     }
 
-    /// Stand-ins for the computer's decoders.
-    #[cfg(all(test, feature = "system-codecs"))]
-    pub(crate) fn stand_in(system: std::sync::Arc<dyn fabric_system_codecs::Decoders>) -> Codecs {
+    /// Stand-ins for the computer's decoders: an app's tests give their own, so they need no decoder installed.
+    #[cfg(feature = "system-codecs")]
+    pub fn stand_in(system: std::sync::Arc<dyn fabric_system_codecs::Decoders>) -> Codecs {
         Codecs { system }
     }
 
@@ -111,7 +113,8 @@ impl fabric_system_codecs::Decoders for Computer {
 }
 
 /// [`decode_audio`], AAC by `codecs`.
-pub(crate) fn decode_audio_in(bytes: &[u8], codecs: &Codecs) -> Result<Audio, String> {
+#[doc(hidden)]
+pub fn decode_audio_in(bytes: &[u8], codecs: &Codecs) -> Result<Audio, String> {
     // ADTS (`.aac`), maybe after an ID3 tag; before MP3, whose frames start alike
     #[cfg(feature = "system-codecs")]
     if fabric_system_codecs::aac::is_adts(after_id3(bytes)) {

@@ -136,7 +136,8 @@ pub fn read_video(bytes: &[u8]) -> Result<Video, String> {
 }
 
 /// [`read_video`], H.264 and HEVC checked against `codecs`.
-pub(crate) fn read_video_in(bytes: &[u8], codecs: &Codecs) -> Result<Video, String> {
+#[doc(hidden)]
+pub fn read_video_in(bytes: &[u8], codecs: &Codecs) -> Result<Video, String> {
     if bytes.starts_with(b"DKIF") {
         // IVF: a 32-byte header (its codec, size and frame rate), then each frame's size and time before it
         let u16_at = |at: usize| bytes.get(at..at + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
@@ -332,7 +333,8 @@ impl Playback {
     }
 
     /// A [`Playback`] whose H.264 and HEVC are decoded by `codecs`.
-    pub(crate) fn new_in(video: Arc<Video>, codecs: Codecs) -> Self {
+    #[doc(hidden)]
+    pub fn new_in(video: Arc<Video>, codecs: Codecs) -> Self {
         let decoder = Decoder::new(&video, &codecs);
         let mut rank: Vec<usize> = (0..video.frames.len()).collect();
         for (place, &frame) in video.order.iter().enumerate() {

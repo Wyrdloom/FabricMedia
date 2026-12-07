@@ -1,6 +1,6 @@
 [package]
 name = "fabric_media"
-version = "0.1.1"
+version = "0.1.2"
 license = "MIT OR Apache-2.0"
 edition = "2024"
 description = "Audio and video made in-house: containers, decoders, audio output and playback, for Fabric apps."

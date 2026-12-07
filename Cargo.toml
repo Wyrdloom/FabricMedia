@@ -22,7 +22,7 @@ license = "MIT OR Apache-2.0"
 # each other here: by path in this workspace, and once published, at least at the version below.
 [workspace.dependencies]
 fabric_audio = { path = "FabricAudio", version = "0.1.2" }
-fabric_flac = { path = "FabricFlac", version = "0.1.1" }
+fabric_flac = { path = "FabricFlac", version = "0.1.2" }
 fabric_matroska = { path = "FabricMatroska", version = "0.1.1" }
 fabric_mp3 = { path = "FabricMp3", version = "0.1.1" }
 fabric_mp4 = { path = "FabricMp4", version = "0.1.2" }

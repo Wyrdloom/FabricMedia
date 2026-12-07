@@ -1,6 +1,6 @@
 [package]
 name = "fabric_flac"
-version = "0.1.1"
+version = "0.1.2"
 license.workspace = true
 edition = "2024"
 description = "Fabric Media's FLAC decoder, in Rust with no dependencies."

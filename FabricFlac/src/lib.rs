@@ -303,20 +303,20 @@ impl<'a> Reader<'a> {
             Stereo::Independent => {}
             Stereo::LeftSide => {
                 for i in 0..block_size {
-                    decoded[1][i] = decoded[0][i] - decoded[1][i];
+                    decoded[1][i] = decoded[0][i].wrapping_sub(decoded[1][i]);
                 }
             }
             Stereo::SideRight => {
                 for i in 0..block_size {
-                    decoded[0][i] += decoded[1][i];
+                    decoded[0][i] = decoded[0][i].wrapping_add(decoded[1][i]);
                 }
             }
             Stereo::MidSide => {
                 for i in 0..block_size {
                     let (mid, side) = (decoded[0][i], decoded[1][i]);
                     let mid = (mid << 1) | (side & 1);
-                    decoded[0][i] = (mid + side) >> 1;
-                    decoded[1][i] = (mid - side) >> 1;
+                    decoded[0][i] = mid.wrapping_add(side) >> 1;
+                    decoded[1][i] = mid.wrapping_sub(side) >> 1;
                 }
             }
         }
@@ -422,29 +422,31 @@ fn residual(b: &mut Bits, s: &mut Vec<i64>, order: usize, block_size: usize) -> 
     Ok(())
 }
 
-/// Undoes a fixed predictor of `order`, in place: each residual becomes its sample.
+/// Undoes a fixed predictor of `order`, in place: each residual becomes its sample. (Wrapping, as a damaged stream's
+/// residuals can be anything: a valid one never comes near the limits, and a damaged one must not panic.)
 fn fixed(s: &mut [i64], order: usize) {
     for i in order..s.len() {
+        let at = |back: usize| s[i - back];
         let predicted = match order {
             0 => 0,
-            1 => s[i - 1],
-            2 => 2 * s[i - 1] - s[i - 2],
-            3 => 3 * s[i - 1] - 3 * s[i - 2] + s[i - 3],
-            _ => 4 * s[i - 1] - 6 * s[i - 2] + 4 * s[i - 3] - s[i - 4],
+            1 => at(1),
+            2 => at(1).wrapping_mul(2).wrapping_sub(at(2)),
+            3 => at(1).wrapping_mul(3).wrapping_sub(at(2).wrapping_mul(3)).wrapping_add(at(3)),
+            _ => at(1).wrapping_mul(4).wrapping_sub(at(2).wrapping_mul(6)).wrapping_add(at(3).wrapping_mul(4)).wrapping_sub(at(4)),
         };
-        s[i] += predicted;
+        s[i] = s[i].wrapping_add(predicted);
     }
 }
 
-/// Undoes a linear predictor, in place.
+/// Undoes a linear predictor, in place (wrapping, as `fixed` does).
 fn lpc(s: &mut [i64], coefficients: &[i64], shift: u32) {
     let order = coefficients.len();
     for i in order..s.len() {
         let mut sum = 0i64;
         for (j, c) in coefficients.iter().enumerate() {
-            sum += c * s[i - 1 - j];
+            sum = sum.wrapping_add(c.wrapping_mul(s[i - 1 - j]));
         }
-        s[i] += sum >> shift;
+        s[i] = s[i].wrapping_add(sum >> shift);
     }
 }
 
@@ -462,6 +464,25 @@ pub fn decode(data: &[u8]) -> Result<Audio, FlacError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A damaged stream's residuals and coefficients can be anything: predicting from them wraps rather than panics
+    /// (a FLAC track in a damaged Matroska file crashed the app that previewed it).
+    #[test]
+    fn a_damaged_streams_predictors_wrap_rather_than_panic() {
+        let mut s = [i64::MAX, i64::MIN, i64::MAX, i64::MIN, 7];
+        lpc(&mut s, &[i64::from(i32::MAX), -3], 0);
+        for order in 0..=4 {
+            let mut s = [i64::MAX, i64::MIN, i64::MAX, i64::MIN, i64::MAX, 7];
+            fixed(&mut s, order);
+        }
+        // (A valid stream's predictions are as they were)
+        let mut s = [10, 20, 1, 1];
+        fixed(&mut s, 2);
+        assert_eq!(s, [10, 20, 31, 43]);
+        let mut s = [4, 2, 1];
+        lpc(&mut s, &[2, 1], 1);
+        assert_eq!(s, [4, 2, 1 + ((2 * 2 + 4) >> 1)]);
+    }
 
     #[test]
     fn bits_are_read_most_significant_first_and_unary_counts_zeros() {

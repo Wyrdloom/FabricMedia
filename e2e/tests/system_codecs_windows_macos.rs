@@ -1,13 +1,11 @@
 //! H.264, HEVC and AAC by Windows' and macOS's own decoders, which aren't FFmpeg's, so pictures and samples are
 //! checked to be close to what `make.py`'s ffmpeg decoded rather than the same: every frame, its size, in a place by
-//! its tag, and every sample. (Linux's, FFmpeg's own, is checked exactly in `linux.rs`.)
+//! its tag, and every sample. (Linux's, FFmpeg's own, is checked exactly in `system_codecs_linux.rs`.) End-to-end tests, run only on a developer's computer.
 #![cfg(any(windows, target_os = "macos"))]
 
+use fabric_media_e2e::fixture;
 use fabric_system_codecs::{VideoCodec, VideoDecoder, aac};
 
-fn fixture(name: &str) -> Vec<u8> {
-    std::fs::read(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
-}
 
 /// Every frame of a file's video track decoded, each tagged by its place in the order shown, as a player tags them;
 /// the pictures by that place.

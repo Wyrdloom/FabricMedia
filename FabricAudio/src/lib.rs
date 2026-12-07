@@ -193,23 +193,49 @@ mod alsa {
 
     fn lib() -> Result<&'static Lib, AudioError> {
         static LIB: OnceLock<Result<Lib, String>> = OnceLock::new();
-        LIB.get_or_init(load).as_ref().map_err(|why| AudioError::NoBackend(why.clone()))
+        LIB.get_or_init(|| load(&Dl)).as_ref().map_err(|why| AudioError::NoBackend(why.clone()))
     }
 
-    fn load() -> Result<Lib, String> {
-        // SAFETY: dlopen and dlsym are given nul-terminated names; each symbol found is ALSA's function of that name,
-        // whose C signature the type it's turned into matches (alsa/pcm.h).
-        unsafe {
-            let handle = dlopen(c"libasound.so.2".as_ptr(), RTLD_NOW);
-            if handle.is_null() {
+    /// How libraries are loaded and their functions found: the system's dynamic loader ([`Dl`]), or a stand-in in
+    /// tests.
+    trait Loader {
+        /// The library loaded (never closed), or what the loader said of why it couldn't be.
+        fn open(&self, name: &CStr) -> Result<*mut c_void, Option<String>>;
+        /// A function of the library, or null when it has none of that name.
+        fn symbol(&self, handle: *mut c_void, name: &CStr) -> *mut c_void;
+    }
+
+    /// `dlopen` and `dlsym`.
+    struct Dl;
+
+    impl Loader for Dl {
+        fn open(&self, name: &CStr) -> Result<*mut c_void, Option<String>> {
+            // SAFETY: dlopen is given a nul-terminated name, and dlerror's text is read at once.
+            unsafe {
+                let handle = dlopen(name.as_ptr(), RTLD_NOW);
+                if !handle.is_null() {
+                    return Ok(handle);
+                }
                 let why = dlerror();
-                let why = if why.is_null() { String::from("libasound.so.2 wasn't found") } else { CStr::from_ptr(why).to_string_lossy().into_owned() };
-                return Err(format!("ALSA isn't installed ({why})."));
+                Err((!why.is_null()).then(|| CStr::from_ptr(why).to_string_lossy().into_owned()))
             }
-            let symbol = |name: &CStr| -> Result<*mut c_void, String> {
-                let f = dlsym(handle, name.as_ptr());
-                if f.is_null() { Err(format!("ALSA has no {}.", name.to_string_lossy())) } else { Ok(f) }
-            };
+        }
+
+        fn symbol(&self, handle: *mut c_void, name: &CStr) -> *mut c_void {
+            // SAFETY: the handle is a library dlopen loaded, and the name is nul-terminated.
+            unsafe { dlsym(handle, name.as_ptr()) }
+        }
+    }
+
+    fn load(loader: &dyn Loader) -> Result<Lib, String> {
+        let handle = loader.open(c"libasound.so.2").map_err(|why| format!("ALSA isn't installed ({}).", why.unwrap_or_else(|| String::from("libasound.so.2 wasn't found"))))?;
+        let symbol = |name: &CStr| -> Result<*mut c_void, String> {
+            let f = loader.symbol(handle, name);
+            if f.is_null() { Err(format!("ALSA has no {}.", name.to_string_lossy())) } else { Ok(f) }
+        };
+        // SAFETY: each symbol found is ALSA's function of that name, whose C signature the type it's turned into
+        // matches (alsa/pcm.h).
+        unsafe {
             Ok(Lib {
                 open: std::mem::transmute::<*mut c_void, Open>(symbol(c"snd_pcm_open")?),
                 set_params: std::mem::transmute::<*mut c_void, SetParams>(symbol(c"snd_pcm_set_params")?),
@@ -241,7 +267,10 @@ mod alsa {
 
     impl Pcm {
         pub fn open(device: &str, format: Format) -> Result<Pcm, AudioError> {
-            let lib = lib()?;
+            Pcm::open_with(lib()?, device, format)
+        }
+
+        fn open_with(lib: &'static Lib, device: &str, format: Format) -> Result<Pcm, AudioError> {
             let name = CString::new(device).map_err(|_| AudioError::Device(String::from("The device's name has a nul in it.")))?;
             let mut handle = std::ptr::null_mut();
             // SAFETY: ALSA is given a place for the handle and a nul-terminated name; the handle is closed on drop.
@@ -294,6 +323,199 @@ mod alsa {
             }
         }
     }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::Output;
+
+        /// A stand-in for ALSA (`libasound`): its functions written in Rust, so the tests need neither ALSA nor a
+        /// sound device. It has the devices `null` and `default`; a device takes at most 8 channels and at most 1,000
+        /// frames a write; its first write underruns (-EPIPE), which `snd_pcm_recover` recovers from unless told to
+        /// fail. What's done to each device is recorded.
+        mod fake {
+            use super::super::*;
+            use std::cell::RefCell;
+
+            /// -ENOENT, -EINVAL, -EPIPE, -EIO.
+            pub const NO_DEVICE: c_int = -2;
+            const INVALID: c_int = -22;
+            const UNDERRUN: c_int = -32;
+            const IO: c_int = -5;
+
+            #[derive(Default)]
+            pub struct Device {
+                pub name: String,
+                pub params: Vec<(c_int, c_int, c_uint, c_uint, c_int, c_uint)>,
+                pub samples: Vec<f32>,
+                pub writes: usize,
+                pub recovered: Vec<c_int>,
+                pub drained: bool,
+                pub closed: bool,
+            }
+
+            thread_local! {
+                /// Every device opened, in order.
+                pub static DEVICES: RefCell<Vec<Device>> = const { RefCell::new(Vec::new()) };
+                /// Whether recovering from an underrun fails.
+                pub static RECOVER_FAILS: RefCell<bool> = const { RefCell::new(false) };
+            }
+
+            /// The device a handle is: its place in DEVICES, plus one.
+            fn with<T>(handle: *mut c_void, f: impl FnOnce(&mut Device) -> T) -> T {
+                DEVICES.with(|d| f(&mut d.borrow_mut()[handle.addr() - 1]))
+            }
+
+            pub unsafe extern "C" fn open(handle: *mut *mut c_void, name: *const c_char, stream: c_int, mode: c_int) -> c_int {
+                // SAFETY: the name is nul-terminated; the handle's place is given.
+                let name = unsafe { CStr::from_ptr(name) }.to_string_lossy().into_owned();
+                if !matches!(name.as_str(), "null" | "default") || stream != PLAYBACK || mode != 0 {
+                    return NO_DEVICE;
+                }
+                let at = DEVICES.with(|d| {
+                    let mut d = d.borrow_mut();
+                    d.push(Device { name, ..Device::default() });
+                    d.len()
+                });
+                // SAFETY: as above.
+                unsafe { *handle = std::ptr::without_provenance_mut(at) };
+                0
+            }
+
+            pub unsafe extern "C" fn set_params(handle: *mut c_void, format: c_int, access: c_int, channels: c_uint, rate: c_uint, resample: c_int, latency: c_uint) -> c_int {
+                with(handle, |d| d.params.push((format, access, channels, rate, resample, latency)));
+                if channels > 8 { INVALID } else { 0 }
+            }
+
+            pub unsafe extern "C" fn writei(handle: *mut c_void, buffer: *const c_void, frames: c_ulong) -> c_long {
+                with(handle, |d| {
+                    d.writes += 1;
+                    if d.writes == 1 {
+                        return c_long::from(UNDERRUN);
+                    }
+                    let channels = d.params.last().map_or(1, |p| p.2 as usize);
+                    let taken = (frames as usize).min(1_000);
+                    // SAFETY: the buffer holds `frames` interleaved frames of f32, as ALSA is told.
+                    d.samples.extend_from_slice(unsafe { std::slice::from_raw_parts(buffer.cast::<f32>(), taken * channels) });
+                    taken as c_long
+                })
+            }
+
+            pub unsafe extern "C" fn recover(handle: *mut c_void, err: c_int, silent: c_int) -> c_int {
+                with(handle, |d| d.recovered.push(err));
+                if RECOVER_FAILS.with(|f| *f.borrow()) || silent != 1 { IO } else { 0 }
+            }
+
+            pub unsafe extern "C" fn drain(handle: *mut c_void) -> c_int {
+                with(handle, |d| d.drained = true);
+                0
+            }
+
+            pub unsafe extern "C" fn close(handle: *mut c_void) -> c_int {
+                with(handle, |d| d.closed = true);
+                0
+            }
+
+            pub unsafe extern "C" fn strerror(err: c_int) -> *const c_char {
+                match err {
+                    NO_DEVICE => c"No such file or directory".as_ptr(),
+                    INVALID => c"Invalid argument".as_ptr(),
+                    IO => c"Input/output error".as_ptr(),
+                    _ => std::ptr::null(),
+                }
+            }
+
+            pub static LIB: Lib = Lib { open, set_params, writei, recover, drain, close, strerror };
+
+            /// The stand-in's functions by their symbols' names, as dlsym finds them.
+            pub fn symbol(name: &[u8]) -> *mut c_void {
+                let f: *const () = match name {
+                    b"snd_pcm_open" => LIB.open as *const (),
+                    b"snd_pcm_set_params" => LIB.set_params as *const (),
+                    b"snd_pcm_writei" => LIB.writei as *const (),
+                    b"snd_pcm_recover" => LIB.recover as *const (),
+                    b"snd_pcm_drain" => LIB.drain as *const (),
+                    b"snd_pcm_close" => LIB.close as *const (),
+                    b"snd_strerror" => LIB.strerror as *const (),
+                    _ => std::ptr::null(),
+                };
+                f.cast_mut().cast()
+            }
+        }
+
+        /// A stand-in loader: libasound there or not (and what it says), maybe lacking a function.
+        struct Loader {
+            there: bool,
+            said: Option<&'static str>,
+            lacking: &'static [u8],
+        }
+
+        impl super::Loader for Loader {
+            fn open(&self, name: &CStr) -> Result<*mut c_void, Option<String>> {
+                assert_eq!(name, c"libasound.so.2");
+                if self.there { Ok(std::ptr::without_provenance_mut(1)) } else { Err(self.said.map(String::from)) }
+            }
+
+            fn symbol(&self, _handle: *mut c_void, name: &CStr) -> *mut c_void {
+                if name.to_bytes() == self.lacking { std::ptr::null_mut() } else { fake::symbol(name.to_bytes()) }
+            }
+        }
+
+        fn devices<T>(f: impl FnOnce(&[fake::Device]) -> T) -> T {
+            fake::DEVICES.with(|d| f(&d.borrow()))
+        }
+
+        fn output(device: &str, format: Format) -> Result<Output, AudioError> {
+            Pcm::open_with(&fake::LIB, device, format).map(|pcm| Output { format, pcm })
+        }
+
+        /// A computer without ALSA, or with one lacking a function, is told so (as Output says it: no backend).
+        #[test]
+        fn a_missing_alsa_is_said() {
+            let none = Loader { there: false, said: Some("libasound.so.2: cannot open shared object file"), lacking: b"" };
+            assert_eq!(load(&none).err().unwrap(), "ALSA isn't installed (libasound.so.2: cannot open shared object file).");
+            let silent = Loader { there: false, said: None, lacking: b"" };
+            assert_eq!(load(&silent).err().unwrap(), "ALSA isn't installed (libasound.so.2 wasn't found).");
+            let lacking = Loader { there: true, said: None, lacking: b"snd_pcm_recover" };
+            assert_eq!(load(&lacking).err().unwrap(), "ALSA has no snd_pcm_recover.");
+            assert!(load(&Loader { there: true, said: None, lacking: b"" }).is_ok());
+            assert_eq!(AudioError::NoBackend(String::from("ALSA isn't installed.")).to_string(), "Sound can't be played here: ALSA isn't installed.");
+        }
+
+        /// Sound is written whole (in as many writes as the device takes, an underrun recovered from and the write
+        /// tried again), a part frame at the end left off; the device is asked for float samples at the format's rate
+        /// and channels, drained, and closed when the output goes.
+        #[test]
+        fn sound_is_written_to_the_device_and_drained() {
+            let mut out = output("null", Format { sample_rate: 48_000, channels: 2 }).unwrap();
+            assert_eq!(out.format(), Format { sample_rate: 48_000, channels: 2 });
+            let tone: Vec<f32> = (0..4_801).map(|i| (i as f32 * 0.05).sin() * 0.2).collect();
+            out.write(&tone).unwrap();
+            out.drain().unwrap();
+            devices(|d| {
+                assert_eq!(d[0].name, "null");
+                assert_eq!(d[0].params, [(FORMAT_FLOAT_LE, ACCESS_RW_INTERLEAVED, 2, 48_000, 1, LATENCY_US)]);
+                assert_eq!(d[0].samples, tone[..4_800]);
+                assert_eq!((d[0].writes, d[0].recovered.as_slice()), (4, [-32].as_slice()), "an underrun, then 1,000, 1,000 and 400 frames");
+                assert!(d[0].drained && !d[0].closed);
+            });
+            drop(out);
+            devices(|d| assert!(d[0].closed));
+        }
+
+        /// A device that isn't there, or doesn't take the format, says so (closing what it opened); a write that
+        /// can't be recovered from says why.
+        #[test]
+        fn a_device_that_cant_play_says_why() {
+            assert_eq!(output("no-such-device", Format { sample_rate: 48_000, channels: 2 }).err(), Some(AudioError::Device(String::from("no-such-device: No such file or directory"))));
+            assert_eq!(output("default", Format { sample_rate: 48_000, channels: 9 }).err(), Some(AudioError::Device(String::from("default didn't take 48000 Hz, 9 channels: Invalid argument"))));
+            devices(|d| assert!(d[0].closed));
+            fake::RECOVER_FAILS.with(|f| *f.borrow_mut() = true);
+            let mut out = output("default", Format { sample_rate: 44_100, channels: 1 }).unwrap();
+            assert_eq!(out.write(&[0.0; 10]), Err(AudioError::Write(String::from("Input/output error"))));
+        }
+    }
+
 }
 
 #[cfg(windows)]
@@ -687,23 +909,5 @@ mod tests {
     fn a_format_with_no_channels_or_rate_is_refused() {
         assert!(matches!(Output::open("null", Format { sample_rate: 0, channels: 2 }), Err(AudioError::BadFormat)));
         assert!(matches!(Output::open("null", Format { sample_rate: 44_100, channels: 0 }), Err(AudioError::BadFormat)));
-    }
-
-    /// ALSA's `null` device takes sound and plays it nowhere: writing, a part frame left off, and draining work; a
-    /// device that isn't there says so. Where there's no ALSA, opening says that.
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn sound_is_written_to_a_device_or_its_absence_said() {
-        match Output::open("null", Format { sample_rate: 48_000, channels: 2 }) {
-            Ok(mut out) => {
-                assert_eq!(out.format(), Format { sample_rate: 48_000, channels: 2 });
-                let tone: Vec<f32> = (0..4_801).map(|i| (i as f32 * 0.05).sin() * 0.2).collect();
-                out.write(&tone).unwrap();
-                out.drain().unwrap();
-                assert!(matches!(Output::open("no-such-device-for-fabric", Format { sample_rate: 48_000, channels: 2 }), Err(AudioError::Device(_))));
-            }
-            Err(AudioError::NoBackend(why)) => assert!(why.contains("ALSA"), "{why}"),
-            Err(other) => panic!("{other}"),
-        }
     }
 }

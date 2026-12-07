@@ -118,9 +118,52 @@ pub struct Sound {
     pub samples: Vec<f32>,
 }
 
-/// A video decoder, the computer's own.
+/// A video decoder: the computer's own, or a stand-in ([`VideoDecoder::from_backend`]).
 pub struct VideoDecoder {
-    inner: system::Video,
+    inner: Inner,
+}
+
+enum Inner {
+    System(system::Video),
+    Backend(Box<dyn VideoBackend>),
+}
+
+/// What a video decoder does, for a stand-in of the computer's own (tests give one written in Rust, so they need no
+/// decoder installed). Fed as [`VideoDecoder`] is.
+#[doc(hidden)]
+pub trait VideoBackend: Send {
+    fn decode(&mut self, frame: &[u8], tag: i64) -> Result<Vec<Picture>, CodecError>;
+    fn finish(&mut self) -> Result<Vec<Picture>, CodecError>;
+    fn reset(&mut self);
+}
+
+/// Where decoders come from: the computer's own ([`computer`]), or stand-ins a test gives (Fabric Media's player
+/// takes them, so its tests need no decoder installed).
+#[doc(hidden)]
+pub trait Decoders: Send + Sync {
+    /// A video decoder for `codec`, given a setup already checked to be readable (or empty, for Annex B).
+    fn video(&self, codec: VideoCodec, config: &[u8]) -> Result<VideoDecoder, CodecError>;
+    /// AAC decoded, given a setup already checked to be readable and the channels it says (0: in the stream).
+    fn aac(&self, config: &[u8], channels: u16, packets: &[&[u8]]) -> Result<Sound, CodecError>;
+}
+
+/// The computer's own decoders.
+struct Computer;
+
+impl Decoders for Computer {
+    fn video(&self, codec: VideoCodec, config: &[u8]) -> Result<VideoDecoder, CodecError> {
+        Ok(VideoDecoder { inner: Inner::System(system::Video::open(codec, config)?) })
+    }
+
+    fn aac(&self, config: &[u8], channels: u16, packets: &[&[u8]]) -> Result<Sound, CodecError> {
+        system::decode_aac(config, channels, packets)
+    }
+}
+
+/// The computer's own decoders, which [`VideoDecoder::new`] and [`decode_aac`] use.
+#[doc(hidden)]
+pub fn computer() -> &'static dyn Decoders {
+    &Computer
 }
 
 impl VideoDecoder {
@@ -128,6 +171,12 @@ impl VideoDecoder {
     /// them; empty for Annex B frames that carry their own). The error says what's missing when the computer has no
     /// decoder for it.
     pub fn new(codec: VideoCodec, config: &[u8]) -> Result<VideoDecoder, CodecError> {
+        VideoDecoder::new_in(computer(), codec, config)
+    }
+
+    /// As [`VideoDecoder::new`], from `decoders`.
+    #[doc(hidden)]
+    pub fn new_in(decoders: &dyn Decoders, codec: VideoCodec, config: &[u8]) -> Result<VideoDecoder, CodecError> {
         let read = match codec {
             VideoCodec::H264 => nal::avcc(config),
             VideoCodec::Hevc => nal::hvcc(config),
@@ -136,31 +185,52 @@ impl VideoDecoder {
             let what = if codec == VideoCodec::H264 { "avcC" } else { "hvcC" };
             return Err(CodecError::Setup(format!("The {} setup (its {what}) is damaged.", codec.name())));
         }
-        Ok(VideoDecoder { inner: system::Video::open(codec, config)? })
+        decoders.video(codec, config)
+    }
+
+    /// A decoder doing what `backend` does: a stand-in's.
+    #[doc(hidden)]
+    pub fn from_backend(backend: Box<dyn VideoBackend>) -> VideoDecoder {
+        VideoDecoder { inner: Inner::Backend(backend) }
     }
 
     /// Decodes a frame (in the order they're stored), tagged `tag`, giving the pictures ready since: none while the
     /// decoder holds frames back to put them in order, and maybe more than one after.
     pub fn decode(&mut self, frame: &[u8], tag: i64) -> Result<Vec<Picture>, CodecError> {
-        self.inner.decode(frame, tag)
+        match &mut self.inner {
+            Inner::System(video) => video.decode(frame, tag),
+            Inner::Backend(backend) => backend.decode(frame, tag),
+        }
     }
 
     /// The pictures still held, at the stream's end; then it takes frames again as from the start.
     pub fn finish(&mut self) -> Result<Vec<Picture>, CodecError> {
-        self.inner.finish()
+        match &mut self.inner {
+            Inner::System(video) => video.finish(),
+            Inner::Backend(backend) => backend.finish(),
+        }
     }
 
     /// Forgets what it holds, to decode from another key frame (a seek).
     pub fn reset(&mut self) {
-        self.inner.reset();
+        match &mut self.inner {
+            Inner::System(video) => video.reset(),
+            Inner::Backend(backend) => backend.reset(),
+        }
     }
 }
 
 /// Decodes AAC: its AudioSpecificConfig, and its packets (raw frames, as MP4 and Matroska keep them) in order. A
 /// packet that can't be decoded is passed over as a frame's silence, so what follows keeps its time.
 pub fn decode_aac(config: &[u8], packets: &[&[u8]]) -> Result<Sound, CodecError> {
+    decode_aac_in(computer(), config, packets)
+}
+
+/// As [`decode_aac`], by `decoders`.
+#[doc(hidden)]
+pub fn decode_aac_in(decoders: &dyn Decoders, config: &[u8], packets: &[&[u8]]) -> Result<Sound, CodecError> {
     let setup = aac::config(config).ok_or_else(|| CodecError::Setup(String::from("The AAC setup (its AudioSpecificConfig) is damaged.")))?;
-    system::decode_aac(config, setup.channels, packets)
+    decoders.aac(config, setup.channels, packets)
 }
 
 /// A decoded frame of sound: its channels and samples, interleaved; or why it can't be read.
@@ -175,6 +245,8 @@ pub(crate) struct Gathered {
     samples: Vec<f32>,
     /// Samples a channel's last frame held, for the silence of one that's lost.
     frame: usize,
+    /// Frames lost before the first one decoded, whose length isn't known until then.
+    lost_first: usize,
     said: Option<String>,
 }
 
@@ -192,11 +264,18 @@ impl Gathered {
                 Ok((channels, samples)) if channels > 0 && (self.channels == 0 || self.channels == channels) => {
                     self.channels = channels;
                     self.frame = samples.len() / usize::from(channels);
+                    // (Frames lost before the first decoded: their silence, now its length is known, so it keeps its
+                    // time)
+                    let lost = std::mem::take(&mut self.lost_first) * self.frame * usize::from(channels);
+                    self.samples.resize(self.samples.len() + lost, 0.0);
                     self.samples.extend(samples);
                 }
                 Ok(_) => self.said = Some(String::from("its channels changed partway")),
                 Err(why) => {
                     self.said = Some(why);
+                    if self.channels == 0 {
+                        self.lost_first += 1;
+                    }
                     self.samples.resize(self.samples.len() + self.frame * usize::from(self.channels), 0.0);
                 }
             }
@@ -207,7 +286,7 @@ impl Gathered {
     pub(crate) fn finish(self, rate: Option<u32>) -> Result<Sound, CodecError> {
         match rate {
             Some(sample_rate) if self.channels > 0 && !self.samples.is_empty() => Ok(Sound { sample_rate, channels: self.channels, samples: self.samples }),
-            _ => Err(CodecError::Decode(format!("This AAC sound couldn't be decoded{}.", self.said.map(|why| format!(": {why}")).unwrap_or_default()))),
+            _ => Err(CodecError::Decode(format!("This AAC sound couldn't be decoded{}.", self.said.map(|why| format!(": {}", why.trim_end_matches('.'))).unwrap_or_default()))),
         }
     }
 }
@@ -221,16 +300,66 @@ mod tests {
     #[test]
     fn frames_gather_and_a_lost_packet_keeps_its_time() {
         let mut gathered = Gathered::default();
+        // (One lost before any is decoded: its silence comes once the first says how long a frame is)
+        gathered.add(Err(CodecError::Decode(String::from("damaged"))));
         gathered.add(Ok(vec![Ok((2, vec![0.5; 8]))]));
         gathered.add(Err(CodecError::Decode(String::from("damaged"))));
         gathered.add(Ok(vec![Ok((1, vec![0.25; 4])), Ok((2, vec![-0.5; 8]))]));
         let sound = gathered.finish(Some(44_100)).unwrap();
         assert_eq!((sound.sample_rate, sound.channels), (44_100, 2));
-        assert_eq!(sound.samples, [[0.5; 8], [0.0; 8], [-0.5; 8]].concat());
+        assert_eq!(sound.samples, [[0.0; 8], [0.5; 8], [0.0; 8], [-0.5; 8]].concat());
         let mut nothing = Gathered::default();
-        nothing.add(Err(CodecError::Decode(String::from("damaged"))));
-        assert_eq!(nothing.finish(Some(44_100)), Err(CodecError::Decode(String::from("This AAC sound couldn't be decoded: damaged."))));
-        assert!(decode_aac(&[0x12], &[]).unwrap_err().to_string().contains("AudioSpecificConfig"));
+        nothing.add(Err(CodecError::Decode(String::from("Decoding failed."))));
+        assert_eq!(nothing.finish(Some(44_100)), Err(CodecError::Decode(String::from("This AAC sound couldn't be decoded: Decoding failed."))));
         assert_eq!(VideoCodec::Hevc.name(), "HEVC");
+    }
+
+    /// Stand-in decoders: the codec and setup each was asked for, and a video decoder that gives each frame's
+    /// picture at once and one more at the end.
+    #[derive(Default)]
+    struct Asked(std::sync::Mutex<Vec<String>>);
+
+    struct Echo(Vec<i64>);
+
+    impl VideoBackend for Echo {
+        fn decode(&mut self, frame: &[u8], tag: i64) -> Result<Vec<Picture>, CodecError> {
+            self.0.push(tag);
+            Ok(vec![Picture { tag, width: 1, height: 1, rgba: frame.to_vec() }])
+        }
+        fn finish(&mut self) -> Result<Vec<Picture>, CodecError> {
+            Ok(vec![Picture { tag: -1, width: 1, height: 1, rgba: Vec::new() }])
+        }
+        fn reset(&mut self) {
+            self.0.clear();
+        }
+    }
+
+    impl Decoders for Asked {
+        fn video(&self, codec: VideoCodec, config: &[u8]) -> Result<VideoDecoder, CodecError> {
+            self.0.lock().unwrap().push(format!("{} {config:?}", codec.name()));
+            Ok(VideoDecoder::from_backend(Box::new(Echo(Vec::new()))))
+        }
+        fn aac(&self, config: &[u8], channels: u16, packets: &[&[u8]]) -> Result<Sound, CodecError> {
+            self.0.lock().unwrap().push(format!("AAC {config:?} {channels} {}", packets.len()));
+            Ok(Sound { sample_rate: 8_000, channels, samples: vec![0.0; packets.len()] })
+        }
+    }
+
+    /// A damaged setup is refused before any decoder is asked for; a readable one (or none, for Annex B) is given
+    /// to the decoders as it is, with AAC's channels as its setup says; and a decoder does what its backend does.
+    #[test]
+    fn setups_are_checked_before_the_decoders_are_asked() {
+        let asked = Asked::default();
+        assert!(matches!(VideoDecoder::new_in(&asked, VideoCodec::H264, &[1, 0, 0, 0, 0xFF, 0xE1, 0, 9]), Err(CodecError::Setup(why)) if why.contains("avcC")));
+        assert!(matches!(VideoDecoder::new_in(&asked, VideoCodec::Hevc, &[1, 2, 3]), Err(CodecError::Setup(why)) if why.contains("hvcC")));
+        assert!(matches!(decode_aac_in(&asked, &[0x12], &[]), Err(CodecError::Setup(why)) if why.contains("AudioSpecificConfig")));
+        assert!(asked.0.lock().unwrap().is_empty());
+        let mut decoder = VideoDecoder::new_in(&asked, VideoCodec::H264, &[]).unwrap();
+        assert_eq!(decoder.decode(&[7], 3).unwrap(), [Picture { tag: 3, width: 1, height: 1, rgba: vec![7] }]);
+        assert_eq!(decoder.finish().unwrap()[0].tag, -1);
+        decoder.reset();
+        let sound = decode_aac_in(&asked, &[0x12, 0x10], &[&[1], &[2]]).unwrap();
+        assert_eq!((sound.channels, sound.samples.len()), (2, 2));
+        assert_eq!(*asked.0.lock().unwrap(), ["H.264 []", "AAC [18, 16] 2 2"]);
     }
 }

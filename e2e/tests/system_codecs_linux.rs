@@ -1,14 +1,12 @@
 //! H.264, HEVC and AAC decoded by this computer's FFmpeg, as `make.py`'s ffmpeg decoded them: each picture the same
 //! (its YUV exactly, so its RGBA as this crate draws it; within a few levels of ffmpeg's own RGBA), in the order
 //! they're shown, from the start or a key frame; each sample the same, and as many. Damaged frames and packets are
-//! refused or passed over, never a panic. (The tests need ffmpeg installed, as it is where they run.)
+//! refused or passed over, never a panic. (They need FFmpeg's libavcodec, and fail without it: end-to-end tests, run only on a developer's computer.)
 #![cfg(target_os = "linux")]
 
+use fabric_media_e2e::fixture;
 use fabric_system_codecs::{CodecError, Picture, VideoCodec, VideoDecoder, aac, nal, yuv};
 
-fn fixture(name: &str) -> Vec<u8> {
-    std::fs::read(format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
-}
 
 /// A file's video track: its setup, its frames in the order they're stored, and when each is shown.
 struct Track {

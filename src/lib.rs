@@ -64,11 +64,59 @@ pub struct Audio {
 /// or FLAC, Vorbis, MP3 or Opus in Matroska or WebM, as turned on, and AAC (alone as ADTS, or in MP4 or Matroska) with
 /// `system-codecs` (a file with video too gives its first sound track). The error says why it couldn't be.
 pub fn decode_audio(bytes: &[u8]) -> Result<Audio, String> {
+    decode_audio_in(bytes, &Codecs::computer())
+}
+
+/// Where the computer's own decoders (`system-codecs`) come from: the computer, or stand-ins in tests, which then
+/// need none installed.
+#[derive(Clone)]
+pub(crate) struct Codecs {
+    #[cfg(feature = "system-codecs")]
+    system: std::sync::Arc<dyn fabric_system_codecs::Decoders>,
+}
+
+impl Codecs {
+    pub(crate) fn computer() -> Codecs {
+        Codecs {
+            #[cfg(feature = "system-codecs")]
+            system: std::sync::Arc::new(Computer),
+        }
+    }
+
+    /// Stand-ins for the computer's decoders.
+    #[cfg(all(test, feature = "system-codecs"))]
+    pub(crate) fn stand_in(system: std::sync::Arc<dyn fabric_system_codecs::Decoders>) -> Codecs {
+        Codecs { system }
+    }
+
+    #[cfg(feature = "system-codecs")]
+    pub(crate) fn system(&self) -> &dyn fabric_system_codecs::Decoders {
+        &*self.system
+    }
+}
+
+/// The computer's own decoders.
+#[cfg(feature = "system-codecs")]
+struct Computer;
+
+#[cfg(feature = "system-codecs")]
+impl fabric_system_codecs::Decoders for Computer {
+    fn video(&self, codec: fabric_system_codecs::VideoCodec, config: &[u8]) -> Result<fabric_system_codecs::VideoDecoder, fabric_system_codecs::CodecError> {
+        fabric_system_codecs::computer().video(codec, config)
+    }
+
+    fn aac(&self, config: &[u8], channels: u16, packets: &[&[u8]]) -> Result<fabric_system_codecs::Sound, fabric_system_codecs::CodecError> {
+        fabric_system_codecs::computer().aac(config, channels, packets)
+    }
+}
+
+/// [`decode_audio`], AAC by `codecs`.
+pub(crate) fn decode_audio_in(bytes: &[u8], codecs: &Codecs) -> Result<Audio, String> {
     // ADTS (`.aac`), maybe after an ID3 tag; before MP3, whose frames start alike
     #[cfg(feature = "system-codecs")]
     if fabric_system_codecs::aac::is_adts(after_id3(bytes)) {
         let (setup, frames) = fabric_system_codecs::aac::adts(after_id3(bytes)).ok_or("This AAC file is damaged.")?;
-        return aac(&setup, &frames);
+        return aac(codecs, &setup, &frames);
     }
     #[cfg(feature = "wav")]
     if bytes.starts_with(b"RIFF") {
@@ -139,7 +187,7 @@ pub fn decode_audio(bytes: &[u8]) -> Result<Audio, String> {
         #[cfg(feature = "system-codecs")]
         if let Some(es) = track.config_of(b"esds").and_then(fabric_mp4::es_descriptor).filter(|es| matches!(es.object_type, 0x40 | 0x66..=0x68)) {
             let frames = track.samples.iter().map(|s| fabric_mp4::sample_data(bytes, s).ok_or("An AAC frame is cut off.")).collect::<Result<Vec<_>, _>>()?;
-            let mut audio = aac(&es.specific, &frames)?;
+            let mut audio = aac(codecs, &es.specific, &frames)?;
             let start = track.start as f64 / f64::from(track.timescale.max(1));
             let length = track.shown.map(|shown| shown as f64 / f64::from(movie.timescale.max(1)));
             trim(&mut audio, start, length);
@@ -183,7 +231,7 @@ pub fn decode_audio(bytes: &[u8]) -> Result<Audio, String> {
                 let frames = file.frames_of(track.number).map(|f| file.frame_data(bytes, f).ok_or("An AAC frame is cut off.")).collect::<Result<Vec<_>, _>>()?;
                 let data: Vec<&[u8]> = frames.iter().map(|f| f.as_ref()).collect();
                 let setup = if track.private.is_empty() { matroska_aac_setup(codec, track.sample_rate, track.channels).ok_or("The AAC track's setup is missing.")? } else { track.private.clone() };
-                let mut audio = aac(&setup, &data)?;
+                let mut audio = aac(codecs, &setup, &data)?;
                 // (Its encoder's delay, when the track says)
                 trim(&mut audio, track.codec_delay as f64 / 1e9, None);
                 audio
@@ -202,8 +250,8 @@ pub fn decode_audio(bytes: &[u8]) -> Result<Audio, String> {
     if bytes.starts_with(b"ID3") || (bytes.len() > 1 && bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0) {
         return mp3(bytes);
     }
-    // (A build with no sound formats turned on reads nothing of it)
-    let _ = bytes;
+    // (A build with no sound formats turned on reads nothing of it, and one without `system-codecs` asks none)
+    let _ = (bytes, codecs);
     Err(String::from("This sound file's format can't be played."))
 }
 
@@ -243,8 +291,8 @@ fn after_id3(bytes: &[u8]) -> &[u8] {
 
 /// AAC by the computer's own decoder, from its AudioSpecificConfig and raw frames.
 #[cfg(feature = "system-codecs")]
-fn aac(setup: &[u8], frames: &[&[u8]]) -> Result<Audio, String> {
-    fabric_system_codecs::decode_aac(setup, frames).map(|a| Audio { sample_rate: a.sample_rate, channels: a.channels, samples: a.samples }).map_err(|e| e.to_string())
+fn aac(codecs: &Codecs, setup: &[u8], frames: &[&[u8]]) -> Result<Audio, String> {
+    fabric_system_codecs::decode_aac_in(codecs.system(), setup, frames).map(|a| Audio { sample_rate: a.sample_rate, channels: a.channels, samples: a.samples }).map_err(|e| e.to_string())
 }
 
 /// Leaves off the first `start` seconds of sound, and keeps `length` seconds of what follows when it's given.
@@ -278,6 +326,116 @@ fn matroska_aac_setup(codec: &str, rate: f64, channels: u64) -> Option<Vec<u8>> 
 #[cfg(feature = "mp3")]
 fn mp3(bytes: &[u8]) -> Result<Audio, String> {
     fabric_mp3::decode(bytes).map(|a| Audio { sample_rate: a.sample_rate, channels: a.channels, samples: a.samples }).map_err(|e| e.to_string())
+}
+
+/// Stand-ins for the computer's own decoders, for the tests: no decoder needs to be installed.
+#[cfg(all(test, feature = "system-codecs"))]
+pub(crate) mod stand_in {
+    use fabric_system_codecs::{CodecError, Picture, Sound, VideoBackend, VideoCodec, VideoDecoder};
+    use std::sync::Mutex;
+
+    /// How a stand-in video decoder gives its pictures back, as the computers' decoders do.
+    #[derive(Clone, Copy, Debug, Default)]
+    pub enum Order {
+        /// Held back (as many as FFmpeg's frame threads and B-frames hold), then in the order shown: by their tags,
+        /// which a player gives as their places in that order.
+        #[default]
+        Shown,
+        /// At once, in the order decoded (VideoToolbox's).
+        Decoded,
+    }
+
+    /// The computer's decoders' stand-ins. Each video frame's picture is its own bytes (so a test knows which frame
+    /// a picture is of), one pixel high; a frame of a unit no decoder reads (`0, 0, 0, 2, 0xFF, 0xFF`) gives none.
+    /// AAC gives 1,024 frames of two channels a packet, at 44.1 kHz, every sample the packet's number; when every
+    /// packet is empty, it says it couldn't be decoded.
+    #[derive(Default)]
+    pub struct Decoders {
+        pub order: Order,
+        refused: Mutex<Option<String>>,
+        packets: Mutex<usize>,
+    }
+
+    /// A frame no decoder can make a picture of.
+    pub const DAMAGED: [u8; 6] = [0, 0, 0, 2, 0xFF, 0xFF];
+    /// How many frames the stand-in holds back, in the order shown.
+    const HOLDS: usize = 4;
+
+    impl Decoders {
+        /// Stand-ins whose video decoders give pictures in `order`.
+        pub fn giving(order: Order) -> Decoders {
+            Decoders { order, ..Decoders::default() }
+        }
+
+        /// From now on, every decoder is refused, the error saying `why` (no decoder on this computer).
+        pub fn refuse(&self, why: &str) {
+            *self.refused.lock().unwrap() = Some(why.to_string());
+        }
+
+        /// How many packets the last AAC had.
+        pub fn last_packets(&self) -> usize {
+            *self.packets.lock().unwrap()
+        }
+
+        fn refused(&self) -> Result<(), CodecError> {
+            self.refused.lock().unwrap().clone().map_or(Ok(()), |why| Err(CodecError::Missing(why)))
+        }
+    }
+
+    struct Video {
+        order: Order,
+        held: Vec<Picture>,
+    }
+
+    impl Video {
+        fn next_shown(&mut self) -> Option<Picture> {
+            let at = (0..self.held.len()).min_by_key(|&i| self.held[i].tag)?;
+            Some(self.held.remove(at))
+        }
+    }
+
+    impl VideoBackend for Video {
+        fn decode(&mut self, frame: &[u8], tag: i64) -> Result<Vec<Picture>, CodecError> {
+            if frame == DAMAGED {
+                return Err(CodecError::Decode(String::from("Invalid data found when processing input")));
+            }
+            self.held.push(Picture { tag, width: frame.len() as u32, height: 1, rgba: frame.to_vec() });
+            let mut out = Vec::new();
+            match self.order {
+                Order::Decoded => out.append(&mut self.held),
+                Order::Shown => {
+                    while self.held.len() > HOLDS {
+                        out.extend(self.next_shown());
+                    }
+                }
+            }
+            Ok(out)
+        }
+
+        fn finish(&mut self) -> Result<Vec<Picture>, CodecError> {
+            Ok(std::iter::from_fn(|| self.next_shown()).collect())
+        }
+
+        fn reset(&mut self) {
+            self.held.clear();
+        }
+    }
+
+    impl fabric_system_codecs::Decoders for Decoders {
+        fn video(&self, _codec: VideoCodec, _config: &[u8]) -> Result<VideoDecoder, CodecError> {
+            self.refused()?;
+            Ok(VideoDecoder::from_backend(Box::new(Video { order: self.order, held: Vec::new() })))
+        }
+
+        fn aac(&self, _config: &[u8], _channels: u16, packets: &[&[u8]]) -> Result<Sound, CodecError> {
+            self.refused()?;
+            *self.packets.lock().unwrap() = packets.len();
+            if packets.iter().all(|p| p.is_empty()) {
+                return Err(CodecError::Decode(String::from("This AAC sound couldn't be decoded.")));
+            }
+            Ok(Sound { sample_rate: 44_100, channels: 2, samples: (0..packets.len()).flat_map(|n| std::iter::repeat_n(n as f32, 2048)).collect() })
+        }
+    }
 }
 
 #[cfg(test)]
@@ -321,29 +479,33 @@ mod tests {
         assert!(decode_audio(b"ID3....").is_err());
     }
 
-    #[cfg(all(feature = "system-codecs", target_os = "linux"))]
-    fn f32s(path: &str) -> Vec<f32> {
-        std::fs::read(format!("{}/{path}", env!("CARGO_MANIFEST_DIR"))).unwrap().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
-    }
-
-    /// AAC by this computer's FFmpeg (installed where the tests run), as ffmpeg's own decode gives it: alone (ADTS,
-    /// after an ID3 tag too, and copied into M4A) every sample; in MP4 its encoder's delay and padding left off as
-    /// the edit list says, and in Matroska as its codec delay and padding say.
-    #[cfg(all(feature = "system-codecs", target_os = "linux"))]
+    /// AAC by stand-ins for the computer's decoder (each packet 1,024 frames of two channels, every sample the
+    /// packet's number, as an AAC-LC decoder gives as many), as ffmpeg gives it: alone (ADTS, after an ID3 tag too,
+    /// and copied into M4A) every frame; in MP4 its encoder's delay and padding left off as the edit list says, and
+    /// in Matroska as its codec delay and padding say; as many samples as ffmpeg's decode of each file
+    /// (`make.py`'s `.f32`), the first left the packet's they're of. The decoder's error is passed on.
+    #[cfg(feature = "system-codecs")]
     #[test]
     fn aac_decodes_alone_and_in_mp4_and_matroska() {
         let fixture = |name: &str| std::fs::read(format!("{}/FabricSystemCodecs/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
-        let whole = f32s("FabricSystemCodecs/tests/fixtures/aac.f32");
-        let edited = f32s("FabricSystemCodecs/tests/fixtures/h264_aac.f32");
+        let samples_in = |name: &str| fixture(name).len() / 4;
+        let stand_in = std::sync::Arc::new(stand_in::Decoders::default());
+        let codecs = Codecs::stand_in(stand_in.clone());
         let mut tagged = b"ID3\x04\0\0\0\0\0\x05hello".to_vec();
         tagged.extend(fixture("aac.aac"));
-        for (name, bytes, reference) in [("aac.aac", fixture("aac.aac"), &whole), ("tagged", tagged, &whole), ("aac.m4a", fixture("aac.m4a"), &whole), ("h264_aac.mp4", fixture("h264_aac.mp4"), &edited), ("h264_aac.mkv", fixture("h264_aac.mkv"), &edited)] {
-            let audio = decode_audio(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
-            assert_eq!((audio.sample_rate, audio.channels, audio.samples.len()), (44_100, 2, reference.len()), "{name}");
-            let worst = audio.samples.iter().zip(reference).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
-            assert!(worst < 1e-6, "{name}: off by up to {worst}");
+        let (whole, edited) = (samples_in("aac.f32"), samples_in("h264_aac.f32"));
+        for (name, bytes, length) in [("aac.aac", fixture("aac.aac"), whole), ("tagged", tagged, whole), ("aac.m4a", fixture("aac.m4a"), whole), ("h264_aac.mp4", fixture("h264_aac.mp4"), edited), ("h264_aac.mkv", fixture("h264_aac.mkv"), edited)] {
+            let audio = decode_audio_in(&bytes, &codecs).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!((audio.sample_rate, audio.channels, audio.samples.len()), (44_100, 2, length), "{name}");
+            // (The encoder's delay, a packet's frames, is left off the start; the padding, off the end)
+            let delay = if name.starts_with("h264") { 1.0 } else { 0.0 };
+            assert_eq!(audio.samples[0], delay, "{name}: its first sample");
+            assert!(stand_in.last_packets() * 2048 >= length, "{name}");
+            assert!(audio.samples.windows(2).all(|w| w[0] <= w[1]), "{name}: in order");
         }
         // A damaged ADTS stream says so
-        assert!(decode_audio(&[0xFF, 0xF1, 0x50, 0x80, 0, 0x1F, 0xFC]).is_err());
+        assert!(decode_audio_in(&[0xFF, 0xF1, 0x50, 0x80, 0, 0x1F, 0xFC], &codecs).is_err());
+        stand_in.refuse("AAC needs a decoder");
+        assert_eq!(decode_audio_in(&fixture("aac.aac"), &codecs).unwrap_err(), "AAC needs a decoder");
     }
 }

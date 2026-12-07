@@ -1,0 +1,16 @@
+[package]
+name = "fabric_media_e2e"
+version = "0.1.0"
+license.workspace = true
+edition = "2024"
+description = "Fabric Media's end-to-end tests: decoding and playing with this computer's own decoders and sound devices. Run locally by PowerShell/Publish.ps1, never in CI, and never published."
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dev-dependencies]
+fabric_media = { path = "..", features = ["system-codecs"] }
+fabric_system_codecs = { workspace = true }
+fabric_mp4 = { workspace = true }
+fabric_audio = { workspace = true }

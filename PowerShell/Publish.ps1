@@ -8,8 +8,8 @@ the commit is cancelled.
 
 Each crate has its own version, and only the crates whose files changed get a new one, so only they are published again:
 a crate is its folder (FabricFlac/ is fabric_flac), the members being those Cargo finds in the workspace, and
-everything else is fabric_media. Files in .taskproxy/ and
-PowerShell/, Markdown files, Cargo.lock, files a crate's exclude leaves out of it (its test fixtures and table
+everything else is fabric_media. Files in .taskproxy/,
+PowerShell/ and e2e/ (the end-to-end tests, never published), Markdown files, Cargo.lock, files a crate's exclude leaves out of it (its test fixtures and table
 scripts), and changes to
 a Cargo.toml in only the versions IncrementVersion.ps1 writes change no version. IncrementVersion.ps1 increments them,
 leaving alone a crate already incremented since the last commit by as much as -Version asks (by a Publish whose commit
@@ -173,7 +173,7 @@ function Get-CodeChanges {
             if ($status -match 'R') { $files += $fields[$i] }
         }
     }
-    $files = @($files | Where-Object { $_ -notmatch '^(\.taskproxy|PowerShell)/' -and $_ -notmatch '\.md$' -and $_ -ne 'Cargo.lock' })
+    $files = @($files | Where-Object { $_ -notmatch '^(\.taskproxy|PowerShell|e2e)/' -and $_ -notmatch '\.md$' -and $_ -ne 'Cargo.lock' })
     if (-not $files.Count) { return @() }
     # Files a crate leaves out of itself, and manifests changed only in their versions
     $crates = @(Get-WorkspaceCrates | Sort-Object { $_.Folder.Length } -Descending)
@@ -247,9 +247,14 @@ if (-not $All -and -not $changes.Count) {
 if (-not $SkipCargoUpdate) { Invoke-Check "Update Fabric Media's Rust dependencies" { cargo update } }
 Invoke-Check "Check Fabric Media's details for crates.io" { Assert-PublishDetails }
 if (-not $SkipTests) {
-    # Both ways: each part is a feature, and fabric_media builds differently with some of them off
-    Invoke-Check "Run Fabric Media's tests with its default features" { cargo test --workspace }
-    Invoke-Check "Run Fabric Media's tests with every feature" { cargo test --workspace --all-features }
+    # The unit tests need nothing outside the repository (no FFmpeg, Media Foundation or VideoToolbox, no sound
+    # device): the end-to-end tests' crate is left out of them. Both ways: each part is a feature, and fabric_media
+    # builds differently with some of them off.
+    Invoke-Check "Run Fabric Media's unit tests with its default features" { cargo test --workspace --exclude fabric_media_e2e }
+    Invoke-Check "Run Fabric Media's unit tests with every feature" { cargo test --workspace --exclude fabric_media_e2e --all-features }
+    # Then the same checks against the real thing, on this computer only (never in CI): the computer's own H.264,
+    # HEVC and AAC decoders (FFmpeg's libavcodec on Linux) and its sound devices (ALSA). They fail when any is missing.
+    Invoke-Check "Run Fabric Media's end-to-end tests" { cargo test -p fabric_media_e2e }
 }
 # Last, once everything has passed, so a Publish that fails leaves the versions alone.
 if (-not $SkipIncrementVersion) {

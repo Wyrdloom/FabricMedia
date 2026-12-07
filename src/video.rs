@@ -4,6 +4,7 @@
 //! MP4 or IVF; and with `system-codecs`, H.264 and HEVC by the computer's own decoders, in Matroska or MP4, whose
 //! frames may be stored out of the order they're shown (B-frames).
 
+use crate::Codecs;
 use std::collections::HashSet;
 use std::sync::Arc;
 
@@ -119,17 +120,23 @@ fn system_codec(codec: Codec) -> Option<fabric_system_codecs::VideoCodec> {
 
 /// A video read, checked to be one this computer decodes: for H.264 and HEVC, that it has a decoder that takes the
 /// stream's setup, or what it needs (FFmpeg's libavcodec on Linux).
-fn checked(video: Video) -> Result<Video, String> {
+fn checked(video: Video, codecs: &Codecs) -> Result<Video, String> {
     #[cfg(feature = "system-codecs")]
     if let Some(codec) = system_codec(video.codec) {
-        fabric_system_codecs::VideoDecoder::new(codec, &video.config).map_err(|e| e.to_string())?;
+        fabric_system_codecs::VideoDecoder::new_in(codecs.system(), codec, &video.config).map_err(|e| e.to_string())?;
     }
+    let _ = codecs;
     Ok(video)
 }
 
 /// The first video track of a WebM, Matroska or IVF file, when it's one this can decode (VP8). The error says why it
 /// isn't.
 pub fn read_video(bytes: &[u8]) -> Result<Video, String> {
+    read_video_in(bytes, &Codecs::computer())
+}
+
+/// [`read_video`], H.264 and HEVC checked against `codecs`.
+pub(crate) fn read_video_in(bytes: &[u8], codecs: &Codecs) -> Result<Video, String> {
     if bytes.starts_with(b"DKIF") {
         // IVF: a 32-byte header (its codec, size and frame rate), then each frame's size and time before it
         let u16_at = |at: usize| bytes.get(at..at + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
@@ -149,7 +156,7 @@ pub fn read_video(bytes: &[u8]) -> Result<Video, String> {
         }
         let duration = frames.last().map_or(0.0, |f| f.time + per);
         let order = order_of(&frames);
-        return checked(Video { codec, config: Vec::new(), width: u32::from(u16_at(12)), height: u32::from(u16_at(14)), frames, order, duration });
+        return checked(Video { codec, config: Vec::new(), width: u32::from(u16_at(12)), height: u32::from(u16_at(14)), frames, order, duration }, codecs);
     }
     #[cfg(feature = "mp4")]
     if bytes.get(4..8).is_some_and(|b| b == b"ftyp" || b == b"moov") {
@@ -171,7 +178,7 @@ pub fn read_video(bytes: &[u8]) -> Result<Video, String> {
             None => (track.duration as f64 - start).max(0.0) / scale,
         };
         let order = order_of(&frames);
-        return checked(Video { codec, config, width: u32::from(track.width), height: u32::from(track.height), frames, order, duration });
+        return checked(Video { codec, config, width: u32::from(track.width), height: u32::from(track.height), frames, order, duration }, codecs);
     }
     #[cfg(feature = "matroska")]
     if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
@@ -186,7 +193,7 @@ pub fn read_video(bytes: &[u8]) -> Result<Video, String> {
         let step = track.default_duration.map_or(0.0, |d| d as f64 / 1e9);
         let duration = file.duration.map(|d| d / 1e9).unwrap_or_else(|| frames.iter().map(|f| f.time).fold(0.0, f64::max) + step);
         let order = order_of(&frames);
-        return checked(Video { codec, config: track.private.clone(), width: track.width as u32, height: track.height as u32, frames, order, duration });
+        return checked(Video { codec, config: track.private.clone(), width: track.width as u32, height: track.height as u32, frames, order, duration }, codecs);
     }
     Err(String::from("This video's format can't be played yet."))
 }
@@ -220,7 +227,8 @@ enum Decoder {
 }
 
 impl Decoder {
-    fn new(video: &Video) -> Decoder {
+    fn new(video: &Video, codecs: &Codecs) -> Decoder {
+        let _ = codecs;
         match video.codec {
             #[cfg(feature = "vp8")]
             Codec::Vp8 => Decoder::Vp8(Box::new(fabric_vp8::Decoder::new())),
@@ -229,7 +237,7 @@ impl Decoder {
             #[cfg(feature = "av1")]
             Codec::Av1 => Decoder::Av1(Box::new(if video.config.is_empty() { fabric_av1::Decoder::new() } else { fabric_av1::Decoder::from_av1c(&video.config).unwrap_or_default() })),
             #[cfg(feature = "system-codecs")]
-            Codec::H264 | Codec::Hevc => match system_codec(video.codec).map(|codec| fabric_system_codecs::VideoDecoder::new(codec, &video.config)) {
+            Codec::H264 | Codec::Hevc => match system_codec(video.codec).map(|codec| fabric_system_codecs::VideoDecoder::new_in(codecs.system(), codec, &video.config)) {
                 Some(Ok(decoder)) => Decoder::System(Box::new(decoder)),
                 _ => Decoder::None,
             },
@@ -276,13 +284,13 @@ impl Decoder {
     }
 
     /// Ready to decode from a key frame.
-    fn reset(&mut self, video: &Video) {
+    fn reset(&mut self, video: &Video, codecs: &Codecs) {
         #[cfg(feature = "system-codecs")]
         if let Decoder::System(d) = self {
             d.reset();
             return;
         }
-        *self = Decoder::new(video);
+        *self = Decoder::new(video, codecs);
     }
 }
 
@@ -295,6 +303,7 @@ fn system_pictures(pictures: Result<Vec<fabric_system_codecs::Picture>, fabric_s
 /// Plays a [`Video`]: [`Playback::frame_at`] gives the picture for a moment, decoding only what it must.
 pub struct Playback {
     video: Arc<Video>,
+    codecs: Codecs,
     decoder: Decoder,
     /// Each frame's place in the order they're shown.
     rank: Vec<usize>,
@@ -319,14 +328,19 @@ const REORDER: usize = 64;
 
 impl Playback {
     pub fn new(video: Arc<Video>) -> Self {
-        let decoder = Decoder::new(&video);
+        Playback::new_in(video, Codecs::computer())
+    }
+
+    /// A [`Playback`] whose H.264 and HEVC are decoded by `codecs`.
+    pub(crate) fn new_in(video: Arc<Video>, codecs: Codecs) -> Self {
+        let decoder = Decoder::new(&video, &codecs);
         let mut rank: Vec<usize> = (0..video.frames.len()).collect();
         for (place, &frame) in video.order.iter().enumerate() {
             if let Some(r) = rank.get_mut(frame) {
                 *r = place;
             }
         }
-        Playback { video, decoder, rank, started: false, start: 0, next: 0, ended: false, came: HashSet::new(), held: Vec::new(), shown: None }
+        Playback { video, codecs, decoder, rank, started: false, start: 0, next: 0, ended: false, came: HashSet::new(), held: Vec::new(), shown: None }
     }
 
     pub fn video(&self) -> &Video {
@@ -356,7 +370,7 @@ impl Playback {
             // From the nearest key frame at or before it
             let key = self.video.frames[..=target].iter().rposition(|f| f.key).unwrap_or(0);
             if !self.started || behind || key > self.next {
-                self.decoder.reset(&self.video);
+                self.decoder.reset(&self.video, &self.codecs);
                 (self.started, self.start, self.next, self.ended) = (true, key, key, false);
                 self.came.clear();
                 self.held.clear();
@@ -461,7 +475,7 @@ mod tests {
 
     /// Every frame as the stream decodes straight through, as Playback should give it.
     fn straight_through(video: &Video) -> Vec<Option<Vec<u8>>> {
-        let mut decoder = Decoder::new(video);
+        let mut decoder = Decoder::new(video, &Codecs::computer());
         video.frames.iter().enumerate().map(|(i, f)| decoder.decode(i, i, &f.data).pop().map(|(_, _, _, rgba)| rgba)).collect()
     }
 
@@ -506,19 +520,24 @@ mod tests {
         assert!(read_video(b"RIFF....").unwrap_err().contains("can't be played"));
     }
 
-    /// H.264 and HEVC, by this computer's FFmpeg (installed where the tests run), in `fabric_system_codecs`'s files:
-    /// stored out of the order they're shown (B-frames).
-    #[cfg(all(feature = "system-codecs", target_os = "linux"))]
+    /// H.264 and HEVC, by stand-ins for the computer's decoders (`crate::stand_in`: each picture its frame's bytes),
+    /// in `fabric_system_codecs`'s files: stored out of the order they're shown (B-frames).
+    #[cfg(feature = "system-codecs")]
     mod system {
         use super::*;
+        use crate::stand_in::{self, Order};
 
         fn fixture(name: &str) -> Vec<u8> {
             std::fs::read(format!("{}/FabricSystemCodecs/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
         }
 
+        fn stand_ins(order: Order) -> Codecs {
+            Codecs::stand_in(std::sync::Arc::new(stand_in::Decoders::giving(order)))
+        }
+
         /// Every frame's picture, by frame, as the decoder gives them decoding straight through.
-        fn pictures(video: &Video) -> Vec<Option<Vec<u8>>> {
-            let mut decoder = fabric_system_codecs::VideoDecoder::new(system_codec(video.codec).unwrap(), &video.config).unwrap();
+        fn pictures(video: &Video, codecs: &Codecs) -> Vec<Option<Vec<u8>>> {
+            let mut decoder = fabric_system_codecs::VideoDecoder::new_in(codecs.system(), system_codec(video.codec).unwrap(), &video.config).unwrap();
             let mut out = vec![None; video.frames.len()];
             let mut all: Vec<_> = video.frames.iter().enumerate().flat_map(|(i, f)| decoder.decode(&f.data, i as i64).unwrap_or_default()).collect();
             all.extend(decoder.finish().unwrap());
@@ -530,35 +549,41 @@ mod tests {
 
         /// Each moment's frame, in the order they're shown, as decoding straight through gives it: forward, then
         /// back, jumps, and the last (which the decoder gives only at the end); in MP4 and Matroska, the edit list's
-        /// offset left off so the first is shown at 0.
+        /// offset left off so the first is shown at 0. With a decoder that holds frames back to give them in the
+        /// order shown (FFmpeg's, Media Foundation's), and one that gives them at once in the order decoded
+        /// (VideoToolbox's).
         #[test]
         fn h264_and_hevc_play_each_moments_frame_in_the_order_shown() {
-            for (file, codec) in [("h264_aac.mp4", Codec::H264), ("h264_aac.mkv", Codec::H264), ("hevc.mp4", Codec::Hevc)] {
-                let video = Arc::new(read_video(&fixture(file)).unwrap_or_else(|e| panic!("{file}: {e}")));
-                assert_eq!((video.codec, video.width, video.height, video.frames.len()), (codec, 96, 72, 20), "{file}");
-                assert_eq!(video.order.len(), 20, "{file}: stored out of the order shown");
-                let times: Vec<f64> = video.order.iter().map(|&i| video.frames[i].time).collect();
-                assert!(times.iter().enumerate().all(|(n, t)| (t - n as f64 / 10.0).abs() < 1e-6), "{file}: {times:?}");
-                assert!((video.duration - 2.0).abs() < 0.05, "{file}: {}", video.duration);
-                let expected = pictures(&video);
-                assert!(expected.iter().all(Option::is_some), "{file}: every frame decodes");
-                let mut playback = Playback::new(video.clone());
-                for (n, &i) in video.order.iter().enumerate() {
-                    let shown = playback.frame_at(n as f64 / 10.0 + 0.01).unwrap_or_else(|| panic!("{file}: nothing new at {n}")).clone();
-                    assert_eq!(shown.index, i, "{file}: shown {n}");
-                    assert!(Some(&shown.rgba) == expected[i].as_ref(), "{file}: shown {n}'s picture");
-                    assert!(playback.frame_at(n as f64 / 10.0 + 0.05).is_none(), "{file}: nothing new within a frame");
-                }
-                for n in [3, 0, 17, 9, 10, 19, 1, 8] {
-                    let i = video.order[n];
-                    let shown = playback.frame_at(n as f64 / 10.0).unwrap_or_else(|| panic!("{file}: nothing at {n}")).clone();
-                    assert_eq!(shown.index, i, "{file}: shown {n}");
-                    assert!(Some(&shown.rgba) == expected[i].as_ref(), "{file}: shown {n}'s picture, after a jump");
+            for order in [Order::Shown, Order::Decoded] {
+                let codecs = stand_ins(order);
+                for (file, codec) in [("h264_aac.mp4", Codec::H264), ("h264_aac.mkv", Codec::H264), ("hevc.mp4", Codec::Hevc)] {
+                    let video = Arc::new(read_video_in(&fixture(file), &codecs).unwrap_or_else(|e| panic!("{file}: {e}")));
+                    assert_eq!((video.codec, video.width, video.height, video.frames.len()), (codec, 96, 72, 20), "{file}");
+                    assert_eq!(video.order.len(), 20, "{file}: stored out of the order shown");
+                    let times: Vec<f64> = video.order.iter().map(|&i| video.frames[i].time).collect();
+                    assert!(times.iter().enumerate().all(|(n, t)| (t - n as f64 / 10.0).abs() < 1e-6), "{file}: {times:?}");
+                    assert!((video.duration - 2.0).abs() < 0.05, "{file}: {}", video.duration);
+                    let expected = pictures(&video, &codecs);
+                    assert!(expected.iter().enumerate().all(|(i, p)| p.as_ref() == Some(&video.frames[i].data)), "{file}: every frame decodes");
+                    let mut playback = Playback::new_in(video.clone(), codecs.clone());
+                    for (n, &i) in video.order.iter().enumerate() {
+                        let shown = playback.frame_at(n as f64 / 10.0 + 0.01).unwrap_or_else(|| panic!("{file} {order:?}: nothing new at {n}")).clone();
+                        assert_eq!(shown.index, i, "{file} {order:?}: shown {n}");
+                        assert!(Some(&shown.rgba) == expected[i].as_ref(), "{file}: shown {n}'s picture");
+                        assert!(playback.frame_at(n as f64 / 10.0 + 0.05).is_none(), "{file}: nothing new within a frame");
+                    }
+                    for n in [3, 0, 17, 9, 10, 19, 1, 8] {
+                        let i = video.order[n];
+                        let shown = playback.frame_at(n as f64 / 10.0).unwrap_or_else(|| panic!("{file} {order:?}: nothing at {n}")).clone();
+                        assert_eq!(shown.index, i, "{file} {order:?}: shown {n}");
+                        assert!(Some(&shown.rgba) == expected[i].as_ref(), "{file}: shown {n}'s picture, after a jump");
+                    }
                 }
             }
             // Fragmented, as streaming writes it: the same frames
-            let mp4 = read_video(&fixture("h264_aac.mp4")).unwrap();
-            let fragmented = read_video(&fixture("h264_fragmented.mp4")).unwrap();
+            let codecs = stand_ins(Order::Shown);
+            let mp4 = read_video_in(&fixture("h264_aac.mp4"), &codecs).unwrap();
+            let fragmented = read_video_in(&fixture("h264_fragmented.mp4"), &codecs).unwrap();
             assert_eq!(fragmented.frames.iter().map(|f| (&f.data, f.key)).collect::<Vec<_>>(), mp4.frames.iter().map(|f| (&f.data, f.key)).collect::<Vec<_>>());
             assert_eq!(fragmented.order, mp4.order);
         }
@@ -567,35 +592,43 @@ mod tests {
         /// frames after it come as decoding straight through gives them.
         #[test]
         fn a_damaged_frame_is_passed_over() {
-            let mut video = read_video(&fixture("h264_aac.mp4")).unwrap();
-            // (A frame's data a unit of no type the decoder reads)
-            let damaged = video.order[6];
-            video.frames[damaged].data = vec![0, 0, 0, 2, 0xFF, 0xFF];
-            let expected = pictures(&video);
-            assert!(expected[damaged].is_none());
-            let video = Arc::new(video);
-            let mut playback = Playback::new(video.clone());
-            for (n, &i) in video.order.iter().enumerate().take(10) {
-                let shown = playback.frame_at(n as f64 / 10.0 + 0.01).map(|s| (s.index, s.rgba.clone()));
-                if i == damaged {
-                    assert!(shown.is_none(), "the frame before it shows on");
-                } else {
-                    let (index, rgba) = shown.unwrap_or_else(|| panic!("nothing new at {n}"));
-                    assert_eq!(index, i);
-                    assert!(Some(&rgba) == expected[i].as_ref(), "shown {n}");
+            for order in [Order::Shown, Order::Decoded] {
+                let codecs = stand_ins(order);
+                let mut video = read_video_in(&fixture("h264_aac.mp4"), &codecs).unwrap();
+                let damaged = video.order[6];
+                video.frames[damaged].data = stand_in::DAMAGED.to_vec();
+                let expected = pictures(&video, &codecs);
+                assert!(expected[damaged].is_none());
+                let video = Arc::new(video);
+                let mut playback = Playback::new_in(video.clone(), codecs);
+                for (n, &i) in video.order.iter().enumerate().take(10) {
+                    let shown = playback.frame_at(n as f64 / 10.0 + 0.01).map(|s| (s.index, s.rgba.clone()));
+                    if i == damaged {
+                        assert!(shown.is_none(), "{order:?}: the frame before it shows on");
+                    } else {
+                        let (index, rgba) = shown.unwrap_or_else(|| panic!("{order:?}: nothing new at {n}"));
+                        assert_eq!(index, i);
+                        assert!(Some(&rgba) == expected[i].as_ref(), "{order:?}: shown {n}");
+                    }
                 }
             }
         }
 
-        /// H.264 is read only when the computer has a decoder that takes it (one is opened to check), and when it
-        /// hasn't (no libavcodec, or a damaged setup standing in for it here), `read_video` says why for the app to
-        /// show, naming the codec.
+        /// H.264 is read only when the computer has a decoder that takes it (one is opened to check): when it has
+        /// none, or the setup is damaged, `read_video` says why for the app to show, naming the codec.
         #[test]
         fn h264_is_read_only_when_the_computer_decodes_it() {
-            let mut video = read_video(&fixture("h264_aac.mp4")).unwrap();
-            assert!(checked(video.clone()).is_ok());
+            let decoders = std::sync::Arc::new(stand_in::Decoders::default());
+            let codecs = Codecs::stand_in(decoders.clone());
+            let mut video = read_video_in(&fixture("h264_aac.mp4"), &codecs).unwrap();
+            assert!(checked(video.clone(), &codecs).is_ok());
             video.config = vec![1, 0, 0, 0, 0xFF, 0xE1, 0, 9];
-            assert!(checked(video).unwrap_err().contains("H.264"), "a damaged setup is refused, with the codec named");
+            assert!(checked(video, &codecs).unwrap_err().contains("H.264"), "a damaged setup is refused, with the codec named");
+            decoders.refuse("H.264 needs FFmpeg's libavcodec: install ffmpeg.");
+            assert_eq!(read_video_in(&fixture("h264_aac.mp4"), &codecs).unwrap_err(), "H.264 needs FFmpeg's libavcodec: install ffmpeg.");
+            // (A video whose decoder is missing plays nothing, rather than failing)
+            let video = Arc::new(read_video_in(&fixture("h264_aac.mp4"), &stand_ins(Order::Shown)).unwrap());
+            assert!(Playback::new_in(video, codecs).frame_at(0.0).is_none());
         }
     }
 }

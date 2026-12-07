@@ -1,0 +1,19 @@
+[package]
+name = "fabric_system_codecs"
+version = "0.1.0"
+license.workspace = true
+edition = "2024"
+description = "Fabric Media's H.264, HEVC and AAC through the computer's own decoders: FFmpeg's libavcodec loaded at run time on Linux, Media Foundation on Windows, VideoToolbox and AudioToolbox on macOS."
+repository = "https://github.com/Wyrdloom/FabricMedia"
+keywords = ["h264", "hevc", "aac", "video", "decoder"]
+categories = ["multimedia::video", "multimedia::audio"]
+# The files the tests decode, and the script that makes them with ffmpeg
+exclude = ["tests/fixtures/"]
+
+[lib]
+name = "fabric_system_codecs"
+path = "src/lib.rs"
+
+[dev-dependencies]
+# The tests read the H.264, HEVC and AAC in their MP4 files with Fabric Media's own reader
+fabric_mp4 = { workspace = true }

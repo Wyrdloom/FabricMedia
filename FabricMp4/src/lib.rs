@@ -68,6 +68,13 @@ pub struct Track {
     pub timescale: u32,
     /// The track's length, in its timescale.
     pub duration: u64,
+    /// Where the track starts being shown, in its timescale: the media time of its edit list's first edit that isn't
+    /// empty (`elst`), which leaves off an audio encoder's delay or the offset B-frames give video's times; 0 without
+    /// one.
+    pub start: u64,
+    /// How long that edit shows it, in the movie's timescale (an audio encoder's padding at the end left off), when
+    /// its edit list says.
+    pub shown: Option<u64>,
     /// Audio: the rate and channels the sample entry gives (the codec's own configuration is the one to trust).
     pub sample_rate: f64,
     pub channels: u16,
@@ -323,6 +330,26 @@ fn fragment(moof: &Atom<'_>, defaults: &[Defaults], tracks: &mut [Track]) -> Res
     Ok(())
 }
 
+/// The media time an edit list (`elst`) starts showing at, and for how long (in the movie's timescale, when it
+/// says): its first edit that isn't empty (an empty one's media time is -1); 0 when every edit is.
+fn edit(elst: &[u8]) -> Result<(u64, Option<u64>)> {
+    let mut r = Read::new(elst);
+    let v = r.version()?;
+    let count = r.u32()?;
+    for _ in 0..count {
+        let (length, media_time) = if v == 1 {
+            (r.u64()?, i64::from_be_bytes(r.u64()?.to_be_bytes()))
+        } else {
+            (u64::from(r.u32()?), i64::from(i32::from_be_bytes(r.u32()?.to_be_bytes())))
+        };
+        r.bytes(4)?;
+        if media_time >= 0 {
+            return Ok((media_time as u64, (length > 0).then_some(length)));
+        }
+    }
+    Ok((0, None))
+}
+
 /// One `trak`, or `None` when it has no media.
 fn read_track(trak: &[u8]) -> Result<Option<Track>> {
     let mut id = 0;
@@ -355,7 +382,8 @@ fn read_track(trak: &[u8]) -> Result<Option<Track>> {
         None => Kind::Other(*b"    "),
     };
     let Some(stbl) = child(mdia, b"minf")?.map(|minf| child(minf, b"stbl")).transpose()?.flatten() else { return Ok(None) };
-    let mut track = Track { id, kind, codec: [0; 4], config: None, timescale, duration, sample_rate: 0.0, channels: 0, width: 0, height: 0, samples: Vec::new() };
+    let (start, shown) = child(trak, b"edts")?.map(|edts| child(edts, b"elst")).transpose()?.flatten().map(edit).transpose()?.unwrap_or((0, None));
+    let mut track = Track { id, kind, codec: [0; 4], config: None, timescale, duration, start, shown, sample_rate: 0.0, channels: 0, width: 0, height: 0, samples: Vec::new() };
     if let Some(stsd) = child(stbl, b"stsd")? {
         read_entry(&mut track, stsd)?;
     }
@@ -662,6 +690,19 @@ mod tests {
         assert_eq!(s.iter().map(|s| (s.time, s.duration)).collect::<Vec<_>>(), [(0, 10), (10, 10), (20, 10), (30, 20), (50, 20)]);
         assert_eq!(s.iter().map(|s| s.composition).collect::<Vec<_>>(), [0, 7, 0, -1, 0]);
         assert_eq!(s.iter().map(|s| s.sync).collect::<Vec<_>>(), [true, false, false, true, false]);
+    }
+
+    /// An edit list starts the track at its first edit that isn't empty, as an encoder's delay and B-frames' offset are
+    /// written; versions 0 and 1 alike.
+    #[test]
+    fn an_edit_list_says_where_the_track_starts() {
+        let empty_then_2048 = full(b"elst", 0, &words(&[2, 500, 0xFFFF_FFFF, 0x0001_0000, 88_200, 2048, 0x0001_0000]));
+        assert_eq!(edit(&empty_then_2048[8..]).unwrap(), (2048, Some(88_200)));
+        let v1 = full(b"elst", 1, &[words(&[1, 0, 1000, 0, 1024]), vec![0, 1, 0, 0]].concat());
+        assert_eq!(edit(&v1[8..]).unwrap(), (1024, Some(1000)));
+        assert_eq!(edit(&full(b"elst", 0, &words(&[1, 0, 7, 0x0001_0000]))[8..]).unwrap(), (7, None), "a length of 0 (fragmented files)");
+        assert_eq!(edit(&full(b"elst", 0, &words(&[0]))[8..]).unwrap(), (0, None));
+        assert!(edit(&full(b"elst", 0, &words(&[1, 5]))[8..]).is_err(), "cut short");
     }
 
     #[test]

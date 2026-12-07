@@ -12,6 +12,10 @@
 //! - `output` ([`fabric_audio`]): sound played on this computer.
 //! - `vp8`, `vp9`, `av1` ([`fabric_vp8`], [`fabric_vp9`], [`fabric_av1`], and [`video`]): video decoded, in WebM,
 //!   Matroska, MP4 or IVF, and played frame by frame.
+//! - `system-codecs` ([`fabric_system_codecs`]): H.264 and HEVC video (in MP4 or Matroska, played through [`video`])
+//!   and AAC sound (in MP4, Matroska or ADTS), decoded by the computer's own decoders, never Fabric Media's (their
+//!   patents' licences cover the systems that ship them). Where the computer has none (Linux without FFmpeg), the
+//!   error says what to install.
 //!
 //! [`decode_audio`] decodes a file of any format turned on, by what it starts with.
 
@@ -37,10 +41,12 @@ pub use fabric_av1;
 pub use fabric_vp8;
 #[cfg(feature = "vp9")]
 pub use fabric_vp9;
+#[cfg(feature = "system-codecs")]
+pub use fabric_system_codecs;
 #[cfg(feature = "wav")]
 pub use fabric_wav;
 
-#[cfg(any(feature = "vp8", feature = "vp9", feature = "av1"))]
+#[cfg(any(feature = "vp8", feature = "vp9", feature = "av1", feature = "system-codecs"))]
 pub mod video;
 
 /// What [`decode_audio`] says of a file with no sound at all (a video without a sound track).
@@ -55,9 +61,15 @@ pub struct Audio {
 }
 
 /// Decodes a sound file by what it starts with: WAV, FLAC, MP3, Opus, Vorbis or FLAC in Ogg, FLAC, MP3 or Opus in MP4,
-/// or FLAC, Vorbis, MP3 or Opus in Matroska or WebM, as turned on (a file with video too gives its first sound track). The error says why it couldn't
-/// be.
+/// or FLAC, Vorbis, MP3 or Opus in Matroska or WebM, as turned on, and AAC (alone as ADTS, or in MP4 or Matroska) with
+/// `system-codecs` (a file with video too gives its first sound track). The error says why it couldn't be.
 pub fn decode_audio(bytes: &[u8]) -> Result<Audio, String> {
+    // ADTS (`.aac`), maybe after an ID3 tag; before MP3, whose frames start alike
+    #[cfg(feature = "system-codecs")]
+    if fabric_system_codecs::aac::is_adts(after_id3(bytes)) {
+        let (setup, frames) = fabric_system_codecs::aac::adts(after_id3(bytes)).ok_or("This AAC file is damaged.")?;
+        return aac(&setup, &frames);
+    }
     #[cfg(feature = "wav")]
     if bytes.starts_with(b"RIFF") {
         return fabric_wav::decode(bytes).map(|a| Audio { sample_rate: a.sample_rate, channels: a.channels, samples: a.samples }).map_err(|e| e.to_string());
@@ -123,13 +135,23 @@ pub fn decode_audio(bytes: &[u8]) -> Result<Audio, String> {
                 return mp3(&frames);
             }
         }
+        // AAC (MPEG-4's, and MPEG-2's three profiles), its delay and padding left off as its edit list says
+        #[cfg(feature = "system-codecs")]
+        if let Some(es) = track.config_of(b"esds").and_then(fabric_mp4::es_descriptor).filter(|es| matches!(es.object_type, 0x40 | 0x66..=0x68)) {
+            let frames = track.samples.iter().map(|s| fabric_mp4::sample_data(bytes, s).ok_or("An AAC frame is cut off.")).collect::<Result<Vec<_>, _>>()?;
+            let mut audio = aac(&es.specific, &frames)?;
+            let start = track.start as f64 / f64::from(track.timescale.max(1));
+            let length = track.shown.map(|shown| shown as f64 / f64::from(movie.timescale.max(1)));
+            trim(&mut audio, start, length);
+            return Ok(audio);
+        }
         return Err(format!("This file's sound ({}) can't be played yet.", String::from_utf8_lossy(&track.codec).trim()));
     }
     #[cfg(feature = "matroska")]
     if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
         let file = fabric_matroska::read(bytes).map_err(|e| e.to_string())?;
         let track = file.first(fabric_matroska::Kind::Audio).ok_or(NO_SOUND)?;
-        let audio = match track.codec.as_str() {
+        let audio: Audio = match track.codec.as_str() {
             #[cfg(feature = "flac")]
             "A_FLAC" => {
                 let native = fabric_matroska::flac_stream(&file, bytes, track).ok_or("The FLAC track is damaged.")?;
@@ -156,9 +178,21 @@ pub fn decode_audio(bytes: &[u8]) -> Result<Audio, String> {
                 }
                 mp3(&frames)?
             }
+            #[cfg(feature = "system-codecs")]
+            codec if codec.starts_with("A_AAC") => {
+                let frames = file.frames_of(track.number).map(|f| file.frame_data(bytes, f).ok_or("An AAC frame is cut off.")).collect::<Result<Vec<_>, _>>()?;
+                let data: Vec<&[u8]> = frames.iter().map(|f| f.as_ref()).collect();
+                let setup = if track.private.is_empty() { matroska_aac_setup(codec, track.sample_rate, track.channels).ok_or("The AAC track's setup is missing.")? } else { track.private.clone() };
+                let mut audio = aac(&setup, &data)?;
+                // (Its encoder's delay, when the track says)
+                trim(&mut audio, track.codec_delay as f64 / 1e9, None);
+                audio
+            }
             other => return Err(format!("This file's sound ({other}) can't be played yet.")),
         };
-        // (Where the sound ends, marked by the last block's discard padding)
+        // (Where the sound ends, marked by the last block's discard padding; never reached in a build that decodes no
+        // sound Matroska holds)
+        #[allow(unreachable_code)]
         let mut audio = audio;
         let drop = file.end_padding(track.number, f64::from(audio.sample_rate)) * usize::from(audio.channels);
         audio.samples.truncate(audio.samples.len().saturating_sub(drop));
@@ -168,6 +202,8 @@ pub fn decode_audio(bytes: &[u8]) -> Result<Audio, String> {
     if bytes.starts_with(b"ID3") || (bytes.len() > 1 && bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0) {
         return mp3(bytes);
     }
+    // (A build with no sound formats turned on reads nothing of it)
+    let _ = bytes;
     Err(String::from("This sound file's format can't be played."))
 }
 
@@ -190,6 +226,53 @@ fn opus_head_of_dops(dops: &[u8]) -> Option<Vec<u8>> {
         head.extend_from_slice(dops.get(11..13 + usize::from(channels))?);
     }
     Some(head)
+}
+
+/// What follows an ID3v2 tag at the start (its header, size, and a footer when it has one), or all of it.
+#[cfg(feature = "system-codecs")]
+fn after_id3(bytes: &[u8]) -> &[u8] {
+    match bytes.get(..10) {
+        Some(h) if h.starts_with(b"ID3") && h[6..10].iter().all(|b| b & 0x80 == 0) => {
+            let size = h[6..10].iter().fold(0usize, |n, &b| (n << 7) | usize::from(b));
+            let footer = if h[5] & 0x10 != 0 { 10 } else { 0 };
+            bytes.get(10 + size + footer..).unwrap_or_default()
+        }
+        _ => bytes,
+    }
+}
+
+/// AAC by the computer's own decoder, from its AudioSpecificConfig and raw frames.
+#[cfg(feature = "system-codecs")]
+fn aac(setup: &[u8], frames: &[&[u8]]) -> Result<Audio, String> {
+    fabric_system_codecs::decode_aac(setup, frames).map(|a| Audio { sample_rate: a.sample_rate, channels: a.channels, samples: a.samples }).map_err(|e| e.to_string())
+}
+
+/// Leaves off the first `start` seconds of sound, and keeps `length` seconds of what follows when it's given.
+#[cfg(all(feature = "system-codecs", any(feature = "mp4", feature = "matroska")))]
+fn trim(audio: &mut Audio, start: f64, length: Option<f64>) {
+    let channels = usize::from(audio.channels.max(1));
+    let rate = f64::from(audio.sample_rate);
+    let skip = ((start * rate).round().max(0.0) as usize * channels).min(audio.samples.len());
+    audio.samples.drain(..skip);
+    if let Some(length) = length {
+        audio.samples.truncate((length * rate).round().max(0.0) as usize * channels);
+    }
+}
+
+/// An AudioSpecificConfig for an old Matroska AAC track that has none (`A_AAC/MPEG4/LC`, `A_AAC/MPEG2/MAIN`, ...),
+/// from its codec ID's profile and the track's rate and channels.
+#[cfg(all(feature = "system-codecs", feature = "matroska"))]
+fn matroska_aac_setup(codec: &str, rate: f64, channels: u64) -> Option<Vec<u8>> {
+    const RATES: [u32; 12] = [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000];
+    let profile = codec.rsplit('/').find(|part| matches!(*part, "MAIN" | "LC" | "SSR" | "LTP"))?;
+    let object_type = match profile {
+        "MAIN" => 1,
+        "LC" => 2,
+        "SSR" => 3,
+        _ => 4,
+    };
+    let index = RATES.iter().position(|&r| f64::from(r) == rate)? as u8;
+    Some(fabric_system_codecs::aac::config_bytes(object_type, index, u8::try_from(channels).ok().filter(|c| (1..=7).contains(c))?).to_vec())
 }
 
 #[cfg(feature = "mp3")]
@@ -236,5 +319,31 @@ mod tests {
             assert!(worst < 1e-5, "{file}: off by up to {worst}");
         }
         assert!(decode_audio(b"ID3....").is_err());
+    }
+
+    #[cfg(all(feature = "system-codecs", target_os = "linux"))]
+    fn f32s(path: &str) -> Vec<f32> {
+        std::fs::read(format!("{}/{path}", env!("CARGO_MANIFEST_DIR"))).unwrap().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect()
+    }
+
+    /// AAC by this computer's FFmpeg (installed where the tests run), as ffmpeg's own decode gives it: alone (ADTS,
+    /// after an ID3 tag too, and copied into M4A) every sample; in MP4 its encoder's delay and padding left off as
+    /// the edit list says, and in Matroska as its codec delay and padding say.
+    #[cfg(all(feature = "system-codecs", target_os = "linux"))]
+    #[test]
+    fn aac_decodes_alone_and_in_mp4_and_matroska() {
+        let fixture = |name: &str| std::fs::read(format!("{}/FabricSystemCodecs/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+        let whole = f32s("FabricSystemCodecs/tests/fixtures/aac.f32");
+        let edited = f32s("FabricSystemCodecs/tests/fixtures/h264_aac.f32");
+        let mut tagged = b"ID3\x04\0\0\0\0\0\x05hello".to_vec();
+        tagged.extend(fixture("aac.aac"));
+        for (name, bytes, reference) in [("aac.aac", fixture("aac.aac"), &whole), ("tagged", tagged, &whole), ("aac.m4a", fixture("aac.m4a"), &whole), ("h264_aac.mp4", fixture("h264_aac.mp4"), &edited), ("h264_aac.mkv", fixture("h264_aac.mkv"), &edited)] {
+            let audio = decode_audio(&bytes).unwrap_or_else(|e| panic!("{name}: {e}"));
+            assert_eq!((audio.sample_rate, audio.channels, audio.samples.len()), (44_100, 2, reference.len()), "{name}");
+            let worst = audio.samples.iter().zip(reference).map(|(a, b)| (a - b).abs()).fold(0.0f32, f32::max);
+            assert!(worst < 1e-6, "{name}: off by up to {worst}");
+        }
+        // A damaged ADTS stream says so
+        assert!(decode_audio(&[0xFF, 0xF1, 0x50, 0x80, 0, 0x1F, 0xFC]).is_err());
     }
 }

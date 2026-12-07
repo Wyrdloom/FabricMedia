@@ -33,7 +33,7 @@ fabric_av1 = { path = "FabricAv1", version = "0.1.1" }
 fabric_ogg = { path = "FabricOgg", version = "0.1.1" }
 fabric_vorbis = { path = "FabricVorbis", version = "0.1.1" }
 fabric_wav = { path = "FabricWav", version = "0.1.1" }
-fabric_system_codecs = { path = "FabricSystemCodecs", version = "0.1.0" }
+fabric_system_codecs = { path = "FabricSystemCodecs", version = "0.1.1" }
 
 [lib]
 name = "fabric_media"

@@ -1,7 +1,8 @@
 # Fabric Media
 
-Audio and video made in-house for Fabric apps (Task Proxy, Faryn), with no outside crates: WAV, FLAC, Vorbis, MP3 and Opus decoders, a VP8 video decoder with playback,
-the Ogg, MP4/MOV and Matroska/WebM containers, and audio output with a player so far, each a crate of its own behind a feature of `fabric_media`.
+Audio and video made in-house for Fabric apps (Task Proxy, Faryn), with no outside crates: WAV, FLAC, Vorbis, MP3 and Opus decoders, VP8, VP9 and AV1 video decoders with playback,
+the Ogg, MP4/MOV and Matroska/WebM containers, and audio output with a player so far, each a crate of its own behind a feature of `fabric_media`. H.264, HEVC and AAC are decoded by the
+computer's own decoders (`fabric_system_codecs`: FFmpeg's libavcodec loaded at run time on Linux, Media Foundation on Windows, VideoToolbox and AudioToolbox on macOS), never one of Fabric Media's.
 
 Fabric Media's docs live in [Task Proxy](https://www.taskproxy.com), as pages in this repository's `.taskproxy/` folder:
 [Fabric Media](.taskproxy/pages/46f82082-2a27-4dad-9d65-5cb8e80a385f.md), [Tasks](.taskproxy/pages/3c1de7ec-5e67-40de-be53-ae49e36111a1.md) and

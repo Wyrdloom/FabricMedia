@@ -242,15 +242,16 @@ struct Context {
 unsafe impl Send for Context {}
 
 impl Context {
-    /// FFmpeg's decoder `decoder` (`h264`, `hevc`, `aac`), given its setup.
-    fn open(lib: &'static Lib, kind: c_int, decoder: &str, what: &str, config: &[u8]) -> Result<Context, CodecError> {
-        let name = CString::new(decoder).map_err(|_| CodecError::Setup(String::from("A decoder's name has a nul in it.")))?;
+    /// The first of FFmpeg's decoders `decoders` it has (`h264`, then `libopenh264`, which builds without FFmpeg's
+    /// own H.264 decoder have), given its setup.
+    fn open(lib: &'static Lib, kind: c_int, decoders: &[&str], what: &str, config: &[u8]) -> Result<Context, CodecError> {
         // SAFETY: each call is FFmpeg's, given what its header asks; everything allocated is freed on every path
         // (the context, packet and frame by Context's drop once it's made; the parameters here).
         unsafe {
-            let codec = (lib.find_decoder_by_name)(name.as_ptr());
+            let names: Vec<CString> = decoders.iter().filter_map(|d| CString::new(*d).ok()).collect();
+            let codec = names.iter().map(|name| (lib.find_decoder_by_name)(name.as_ptr())).find(|c| !c.is_null()).unwrap_or(std::ptr::null());
             if codec.is_null() {
-                return Err(CodecError::Missing(format!("This computer's FFmpeg can't decode {what} (its libavcodec was built without the {decoder} decoder): install an ffmpeg that can.")));
+                return Err(CodecError::Missing(format!("This computer's FFmpeg can't decode {what} (its libavcodec was built without {}): install an ffmpeg that can.", decoders.join(" or "))));
             }
             let out = Context { lib, ctx: (lib.alloc_context)(codec), packet: (lib.packet_alloc)(), frame: (lib.frame_alloc)() };
             if out.ctx.is_null() || out.packet.is_null() || out.frame.is_null() {
@@ -378,11 +379,11 @@ impl Drop for Context {
     }
 }
 
-/// The decoder FFmpeg names for a codec.
-fn decoder_name(codec: VideoCodec) -> &'static str {
+/// FFmpeg's decoders for a codec, its own first.
+fn decoder_names(codec: VideoCodec) -> &'static [&'static str] {
     match codec {
-        VideoCodec::H264 => "h264",
-        VideoCodec::Hevc => "hevc",
+        VideoCodec::H264 => &["h264", "libopenh264"],
+        VideoCodec::Hevc => &["hevc"],
     }
 }
 
@@ -398,7 +399,7 @@ impl Video {
     }
 
     fn open_with(lib: &'static Lib, codec: VideoCodec, config: &[u8]) -> Result<Video, CodecError> {
-        Ok(Video { context: Context::open(lib, MEDIA_VIDEO, decoder_name(codec), codec.name(), config)?, codec })
+        Ok(Video { context: Context::open(lib, MEDIA_VIDEO, decoder_names(codec), codec.name(), config)?, codec })
     }
 
     pub fn decode(&mut self, data: &[u8], tag: i64) -> Result<Vec<Picture>, CodecError> {
@@ -480,7 +481,7 @@ pub fn decode_aac(config: &[u8], channels_by_config: u16, packets: &[&[u8]]) -> 
 }
 
 fn decode_aac_with(lib: &'static Lib, config: &[u8], channels_by_config: u16, packets: &[&[u8]]) -> Result<Sound, CodecError> {
-    let mut context = Context::open(lib, MEDIA_AUDIO, "aac", "AAC", config)?;
+    let mut context = Context::open(lib, MEDIA_AUDIO, &["aac", "libfdk_aac"], "AAC", config)?;
     let mut sound = crate::Gathered::default();
     for packet in packets {
         let mut frames = Vec::new();
@@ -581,8 +582,10 @@ mod tests {
 
     #[test]
     fn a_decoder_this_ffmpeg_lacks_says_so() {
-        let refused = Context::open(installed(), MEDIA_VIDEO, "no-such-decoder", "Nothing", &[]).err().unwrap();
-        assert!(matches!(&refused, CodecError::Missing(why) if why.contains("built without the no-such-decoder decoder")), "{refused}");
+        let refused = Context::open(installed(), MEDIA_VIDEO, &["no-such-decoder", "nor-this"], "Nothing", &[]).err().unwrap();
+        assert!(matches!(&refused, CodecError::Missing(why) if why.contains("built without no-such-decoder or nor-this")), "{refused}");
+        // (One that's there, after one that isn't)
+        assert!(Context::open(installed(), MEDIA_VIDEO, &["no-such-decoder", "h264"], "H.264", &[]).is_ok());
         assert!(LIBRARIES.iter().any(|name| name.ends_with(&format!(".{}", unsafe { (installed().version)() } >> 16))));
     }
 }

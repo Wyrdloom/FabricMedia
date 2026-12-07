@@ -19,3 +19,14 @@ Work that's done in the code but still needs checking by hand, on another comput
 cargo test -p fabric_audio
 cargo run --example play -- FabricFlac/tests/fixtures/stereo16_lpc.flac
 ```
+
+<!-- segment -->
+
+## Check H.264, HEVC and AAC on Windows and macOS
+
+`fabric_system_codecs` decodes them with Media Foundation on Windows and VideoToolbox and AudioToolbox on macOS: both compile (checked from Linux with `cargo clippy -p fabric_system_codecs --all-targets --target x86_64-pc-windows-msvc` and `--target aarch64-apple-darwin`), but haven't decoded anything yet. Linux's, FFmpeg's libavcodec, is tested. On each, run the crate's tests, which decode the fixtures and compare them with ffmpeg's decode (HEVC on Windows needs Microsoft's HEVC Video Extensions):
+
+```pwsh
+cargo test -p fabric_system_codecs
+```
+

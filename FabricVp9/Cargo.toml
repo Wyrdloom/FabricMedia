@@ -1,6 +1,6 @@
 [package]
 name = "fabric_vp9"
-version = "0.1.1"
+version = "0.1.2"
 license.workspace = true
 edition = "2024"
 description = "Fabric Media's VP9 decoder, ported to safe Rust: profiles 0 to 3 to YUV pictures."

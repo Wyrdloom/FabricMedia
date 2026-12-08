@@ -198,6 +198,10 @@ impl<'a> Read<'a> {
 }
 
 /// Reads an MP4 or QuickTime file's tracks.
+/// The most samples a track may have: far past any real file's (ten hours of 48 kHz AAC is 1.7 M), and a crafted one
+/// can't ask for more.
+pub const MOST_SAMPLES: usize = 1 << 24;
+
 pub fn read(data: &[u8]) -> Result<Movie> {
     let top = atoms(data).map_err(|_| Mp4Error::NotMp4)?;
     let known: [&[u8; 4]; 10] = [b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot", b"uuid", b"styp", b"sidx"];
@@ -230,10 +234,10 @@ pub fn read(data: &[u8]) -> Result<Movie> {
         fragment(moof, &defaults, &mut tracks)?;
     }
     for track in &mut tracks {
-        let end = track.samples.last().map_or(0, |s| s.time + u64::from(s.duration));
+        let end = track.samples.last().map_or(0, |s| s.time.saturating_add(u64::from(s.duration)));
         track.duration = track.duration.max(end);
     }
-    let duration = tracks.iter().map(|t| t.duration * u64::from(timescale) / u64::from(t.timescale.max(1))).fold(duration, u64::max);
+    let duration = tracks.iter().map(|t| (u128::from(t.duration) * u128::from(timescale) / u128::from(t.timescale.max(1))).min(u128::from(u64::MAX)) as u64).fold(duration, u64::max);
     Ok(Movie { brand, timescale, duration, tracks })
 }
 
@@ -291,7 +295,7 @@ fn fragment(moof: &Atom<'_>, defaults: &[Defaults], tracks: &mut [Track]) -> Res
         // where the one before's data ended
         let base = explicit_base.unwrap_or(if tf & 0x0002_0000 != 0 || index == 0 { moof_at } else { data_end });
         let Some(track) = tracks.iter_mut().find(|t| t.id == id) else { continue };
-        let mut time = track.samples.last().map_or(0, |s| s.time + u64::from(s.duration));
+        let mut time = track.samples.last().map_or(0, |s| s.time.saturating_add(u64::from(s.duration)));
         if let Some(tfdt) = child(traf.body, b"tfdt")? {
             let mut r = Read::new(tfdt);
             time = if r.version()? == 1 { r.u64()? } else { u64::from(r.u32()?) };
@@ -309,6 +313,10 @@ fn fragment(moof: &Atom<'_>, defaults: &[Defaults], tracks: &mut [Track]) -> Res
                 next = base.checked_add_signed(offset).ok_or(Mp4Error::Corrupt("a run's data is before its file"))?;
             }
             let first_flags = if rf & 0x04 != 0 { Some(r.u32()?) } else { None };
+            // (A run with no per-sample fields takes no room, so its count is checked against the most a track has)
+            if count > MOST_SAMPLES.saturating_sub(track.samples.len()) {
+                return Err(Mp4Error::Corrupt("a fragment has more samples than a track can"));
+            }
             track.samples.reserve(count);
             for i in 0..count {
                 let duration = if rf & 0x100 != 0 { r.u32()? } else { d.duration };
@@ -321,8 +329,8 @@ fn fragment(moof: &Atom<'_>, defaults: &[Defaults], tracks: &mut [Track]) -> Res
                     0
                 };
                 track.samples.push(Sample { offset: next, size, time, duration, composition, sync: flags_sync(flags) });
-                next += u64::from(size);
-                time += u64::from(duration);
+                next = next.saturating_add(u64::from(size));
+                time = time.saturating_add(u64::from(duration));
             }
         }
         data_end = next;
@@ -467,7 +475,7 @@ fn samples(stbl: &[u8]) -> Result<Vec<Sample>> {
         let fixed = r.u32()?;
         if fixed != 0 {
             let n = r.u32()? as usize;
-            if n > stsz.len().saturating_mul(1024) + (1 << 24) {
+            if n > MOST_SAMPLES {
                 return Err(Mp4Error::Corrupt("the sample count is out of reach"));
             }
             vec![fixed; n]
@@ -480,7 +488,7 @@ fn samples(stbl: &[u8]) -> Result<Vec<Sample>> {
         r.version()?;
         r.bytes(3)?;
         let bits = r.u8()?;
-        let n = r.u32()? as usize;
+        let n = (r.u32()? as usize).min(MOST_SAMPLES);
         let bytes = r.bytes((n * usize::from(bits)).div_ceil(8))?;
         (0..n)
             .map(|i| match bits {
@@ -519,17 +527,25 @@ fn samples(stbl: &[u8]) -> Result<Vec<Sample>> {
             runs.push((first.max(1) as usize - 1, per as usize));
         }
     }
-    let mut out = Vec::with_capacity(n);
+    let mut out = Vec::with_capacity(n.min(MOST_SAMPLES));
     let mut sample = 0;
+    // (The runs walked in step with the chunks, sorted by their first chunk: looking each chunk's up from the end took
+    // chunks × runs steps, minutes for a crafted file)
+    runs.sort_by_key(|(first, _)| *first);
+    let mut run = 0;
+    let mut per = 0;
     'chunks: for (c, &start) in chunks.iter().enumerate() {
-        let per = runs.iter().rev().find(|(first, _)| *first <= c).map_or(0, |(_, per)| *per);
+        while run < runs.len() && runs[run].0 <= c {
+            per = runs[run].1;
+            run += 1;
+        }
         let mut offset = start;
         for _ in 0..per {
             if sample == n {
                 break 'chunks;
             }
             out.push(Sample { offset, size: sizes[sample], time: 0, duration: 0, composition: 0, sync: true });
-            offset += u64::from(sizes[sample]);
+            offset = offset.saturating_add(u64::from(sizes[sample]));
             sample += 1;
         }
     }
@@ -544,7 +560,7 @@ fn samples(stbl: &[u8]) -> Result<Vec<Sample>> {
             for _ in 0..count {
                 let Some(s) = out.get_mut(i) else { break };
                 (s.time, s.duration) = (time, delta);
-                time += u64::from(delta);
+                time = time.saturating_add(u64::from(delta));
                 i += 1;
             }
         }
@@ -703,6 +719,31 @@ mod tests {
         assert_eq!(edit(&full(b"elst", 0, &words(&[1, 0, 7, 0x0001_0000]))[8..]).unwrap(), (7, None), "a length of 0 (fragmented files)");
         assert_eq!(edit(&full(b"elst", 0, &words(&[0]))[8..]).unwrap(), (0, None));
         assert!(edit(&full(b"elst", 0, &words(&[1, 5]))[8..]).is_err(), "cut short");
+    }
+
+    /// A run with no per-sample fields, claiming 4 billion samples in a few bytes, is refused (it asked for 137 GB).
+    #[test]
+    fn a_fragment_claiming_billions_of_samples_is_refused() {
+        let stbl = [full(b"stsd", 0, &words(&[0])), full(b"stsz", 0, &words(&[0, 0])), full(b"stco", 0, &words(&[0]))].concat();
+        let minf = atom(b"minf", &atom(b"stbl", &stbl));
+        let mdia = [full(b"mdhd", 0, &words(&[0, 0, 1000, 0, 0])), full(b"hdlr", 0, &[0, 0, 0, 0, b'v', b'i', b'd', b'e']), minf].concat();
+        let trak = [full(b"tkhd", 0, &words(&[0, 0, 1])), atom(b"mdia", &mdia)].concat();
+        let moov = atom(b"moov", &[full(b"mvhd", 0, &words(&[0, 0, 1000, 0])), atom(b"trak", &trak)].concat());
+        let traf = [atom(b"tfhd", &[vec![0, 2, 0, 0], words(&[1])].concat()), atom(b"trun", &[vec![0, 0, 0, 0], words(&[0xFFFF_FFFF])].concat())].concat();
+        let file = [atom(b"ftyp", b"isom"), moov, atom(b"moof", &atom(b"traf", &traf))].concat();
+        assert!(read(&file).is_err());
+    }
+
+    /// Many chunks and many sample-per-chunk runs are read in step, not each chunk's run looked up from the end.
+    #[test]
+    fn sample_runs_are_read_in_step_with_the_chunks() {
+        let n = 20_000u32;
+        let stco = full(b"stco", 0, &[words(&[n]), (0..n).flat_map(|i| (i * 10).to_be_bytes()).collect()].concat());
+        let stsc = full(b"stsc", 0, &[words(&[n]), (0..n).flat_map(|i| [(i + 1).to_be_bytes(), 1u32.to_be_bytes(), 1u32.to_be_bytes()].concat()).collect()].concat());
+        let stbl = [full(b"stsz", 0, &words(&[1, n])), stco, stsc].concat();
+        let s = samples(&stbl).unwrap();
+        assert_eq!(s.len(), n as usize);
+        assert_eq!((s[0].offset, s[n as usize - 1].offset), (0, u64::from(n - 1) * 10), "each chunk's one sample");
     }
 
     #[test]

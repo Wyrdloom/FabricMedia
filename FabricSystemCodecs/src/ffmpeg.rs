@@ -296,7 +296,11 @@ impl Context {
             (*parameters).codec_type = kind;
             (*parameters).codec_id = (*codec).id;
             if !config.is_empty() {
-                let size = c_int::try_from(config.len()).map_err(|_| CodecError::Setup(format!("The {what} setup is too large.")))?;
+                // (Freed when refused here too: it was let go without)
+                let Ok(size) = c_int::try_from(config.len()) else {
+                    (lib.parameters_free)(&mut parameters);
+                    return Err(CodecError::Setup(format!("The {what} setup is too large.")));
+                };
                 let extradata = (lib.mallocz)(config.len() + PADDING).cast::<u8>();
                 if extradata.is_null() {
                     (lib.parameters_free)(&mut parameters);
@@ -543,16 +547,23 @@ fn samples(frame: &Frame, context: &Context, channels_by_config: u16) -> Result<
         "dbl" => 8,
         _ => return Err(format!("its sample format ({name}) isn't one this reads")),
     };
-    // Channels: a planar frame's planes (beyond eight, its extended planes, as many as its configuration says); an
-    // interleaved one's, its configuration's
-    let channels = if planar {
-        let shown = frame.data.iter().take_while(|p| !p.is_null()).count();
-        if shown == 8 && usize::from(channels_by_config) > 8 { usize::from(channels_by_config) } else { shown }
-    } else {
-        usize::from(channels_by_config)
+    // Channels: the decoder's own count (`ac`), never only what the file's configuration claims (an AAC config
+    // claiming 8 over a mono stream had this read past FFmpeg's buffer); else a planar frame's planes, or the
+    // configuration's
+    let decoder = context.option(c"ac").and_then(|n| usize::try_from(n).ok()).filter(|n| *n > 0);
+    let channels = match decoder {
+        Some(n) => n,
+        None if planar => frame.data.iter().take_while(|p| !p.is_null()).count(),
+        None => usize::from(channels_by_config),
     };
-    if channels == 0 {
+    if channels == 0 || channels > 255 {
         return Err(String::from("its channels aren't known"));
+    }
+    // (Each plane, or the one interleaved, holds no less than what's read from it: FFmpeg's line size says)
+    let line = usize::try_from(frame.linesize[0]).unwrap_or(0);
+    let needed = count.saturating_mul(size).saturating_mul(if planar { 1 } else { channels });
+    if needed > line {
+        return Err(String::from("its frame holds less than it says"));
     }
     let value = |bytes: &[u8]| -> f32 {
         match format {
@@ -817,6 +828,7 @@ mod tests {
                         let left = f32::from(value) / 100.0;
                         ctx.planes = vec![[left; 4].iter().flat_map(|s| s.to_ne_bytes()).collect(), [-left; 4].iter().flat_map(|s| s.to_ne_bytes()).collect()];
                         (f.nb_samples, f.format) = (4, 8);
+                        f.linesize[0] = 16;
                     }
                 }
                 ctx.pointers = ctx.planes.iter_mut().map(|p| p.as_mut_ptr()).collect();
@@ -905,6 +917,7 @@ mod tests {
                     (HEVC, b"colorspace") => 1,
                     (HEVC, b"color_range") => 2,
                     (AAC, b"ar") => 44_100,
+                    (AAC, b"ac") => 2,
                     // (AVERROR_OPTION_NOT_FOUND)
                     _ => return -0x5446_50F8,
                 };
@@ -1191,8 +1204,14 @@ mod tests {
         // SAFETY: a frame of nulls and zeros is an empty one, filled in below with planes that outlive its use.
         let mut frame: Frame = unsafe { std::mem::zeroed() };
         let mut s16: Vec<u8> = [16_384i16, -16_384, 8_192, 0].iter().flat_map(|s| s.to_ne_bytes()).collect();
-        (frame.format, frame.nb_samples, frame.data[0]) = (1, 2, s16.as_mut_ptr());
+        (frame.format, frame.nb_samples, frame.data[0], frame.linesize[0]) = (1, 2, s16.as_mut_ptr(), 8);
         assert_eq!(samples(&frame, &context, 2), Ok((2, vec![0.5, -0.5, 0.25, 0.0])));
+        // The decoder's channels, not the file's setup's claim (8 claimed over 2 read past the frame)
+        assert_eq!(samples(&frame, &context, 8), Ok((2, vec![0.5, -0.5, 0.25, 0.0])));
+        // A frame holding less than its samples: refused, never read past
+        frame.linesize[0] = 6;
+        assert_eq!(samples(&frame, &context, 2), Err(String::from("its frame holds less than it says")));
+        frame.linesize[0] = 16;
         let mut left: Vec<u8> = [0.5f64, 0.25].iter().flat_map(|s| s.to_ne_bytes()).collect();
         let mut right: Vec<u8> = [-1.0f64, 1.0].iter().flat_map(|s| s.to_ne_bytes()).collect();
         let mut planes = [left.as_mut_ptr(), right.as_mut_ptr()];
@@ -1201,7 +1220,7 @@ mod tests {
         frame.format = 5;
         assert_eq!(samples(&frame, &context, 2), Err(String::from("its sample format (u8p) isn't one this reads")));
         frame.format = 3;
-        assert_eq!(samples(&frame, &context, 0), Err(String::from("its channels aren't known")));
+        assert!(samples(&frame, &context, 0).is_ok(), "the decoder says its channels when the setup doesn't");
         // (A picture in a pixel format it doesn't draw)
         frame.format = 2;
         assert_eq!(picture(&frame, &context).err(), Some(String::from("its pixel format (rgb24) isn't one this draws")));

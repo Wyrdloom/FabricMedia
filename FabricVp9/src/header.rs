@@ -311,6 +311,9 @@ pub fn read_uncompressed(
             "its frames are larger than 16384 pixels across or down",
         ));
     }
+    if h.width as usize * h.height as usize > crate::MOST_PIXELS {
+        return Err(Vp9Error::Unsupported("frames larger than 8192 by 8192 pixels"));
+    }
     if h.error_resilient {
         h.refresh_frame_context = false;
         h.frame_parallel = true;

@@ -105,7 +105,7 @@ impl File {
     /// How many of track `number`'s decoded frames (at `rate` a second) to drop from its end: its blocks' discard
     /// padding (how WebM marks where Vorbis and Opus end, as Ogg's last granule position does).
     pub fn end_padding(&self, number: u64, rate: f64) -> usize {
-        let ns: i64 = self.frames_of(number).map(|f| f.discard.max(0)).sum();
+        let ns: i64 = self.frames_of(number).map(|f| f.discard.max(0)).fold(0, i64::saturating_add);
         (ns as f64 * rate / 1e9).round() as usize
     }
 
@@ -118,6 +118,9 @@ impl File {
         }
     }
 }
+
+/// The most bytes a track's header stripping may put back before each frame.
+const MOST_STRIP: usize = 256;
 
 // Element IDs, as stored (with their length marker)
 const EBML: u64 = 0x1A45_DFA3;
@@ -351,6 +354,11 @@ fn read_encodings(data: &[u8], body: Range<usize>) -> Result<Vec<u8>> {
                     if algo != 3 {
                         return Err(MatroskaError::Compressed);
                     }
+                    // (Real files strip a few header bytes: one stripping a whole file's worth, put back before every
+                    // frame, made hundreds of gigabytes)
+                    if settings.len() > MOST_STRIP {
+                        return Err(MatroskaError::Corrupt("a track strips more than a frame's header"));
+                    }
                     strip = settings;
                 }
                 CONTENT_ENCRYPTION => return Err(MatroskaError::Compressed),
@@ -381,7 +389,7 @@ fn read_cluster(data: &[u8], cluster: &Element, scale: u64, file: &mut File) -> 
         }
         at = e.body.end;
         match e.id {
-            CLUSTER_TIMESTAMP => base = uint(&data[e.body]) as i64,
+            CLUSTER_TIMESTAMP => base = uint(&data[e.body]).min(i64::MAX as u64) as i64,
             SIMPLE_BLOCK => read_block(data, e.body, base, scale, Group::default(), file)?,
             BLOCK_GROUP => {
                 let (mut block, mut group, mut referenced) = (None, Group::default(), false);
@@ -434,7 +442,7 @@ fn read_block(data: &[u8], body: Range<usize>, base: i64, scale: u64, group: Gro
     at += 3;
     // (A SimpleBlock says whether it's a key frame; a Block is one when nothing is referenced)
     let key = group.key.unwrap_or(flags & 0x80 != 0);
-    let time = (base + relative).saturating_mul(scale as i64);
+    let time = base.saturating_add(relative).saturating_mul(scale.min(i64::MAX as u64) as i64);
     let mut ranges = Vec::new();
     match (flags >> 1) & 3 {
         0 => ranges.push(at..end),
@@ -476,6 +484,10 @@ fn read_block(data: &[u8], body: Range<usize>, base: i64, scale: u64, group: Gro
         }
     }
     let n = ranges.len();
+    // (No more frames than the file has bytes: laced frames of nothing, 256 to a 7-byte block, made gigabytes of them)
+    if file.frames.len().saturating_add(n) > data.len() {
+        return Err(MatroskaError::Corrupt("more frames than the file holds"));
+    }
     for (i, range) in ranges.into_iter().enumerate() {
         let last = i + 1 == n;
         file.frames.push(Frame { track, time, duration: if n == 1 { group.duration } else { None }, key, discard: if last { group.discard } else { 0 }, range });
@@ -579,6 +591,19 @@ mod tests {
         cut.truncate(cut.len() - 3);
         assert!(read(&cut).is_err());
         assert_eq!(xiph_headers(&[2, 1, 2, 9, 8, 8, 7]).unwrap(), [&[9][..], &[8, 8], &[7]]);
+        // Many empty laced frames: never more frames than the file has bytes (a 1 MB file made 38 M)
+        let empty = el(&[0xA3], &[0x81, 0, 0, 0x04, 255]);
+        let cluster = el(&[0x1F, 0x43, 0xB6, 0x75], &empty.repeat(64));
+        assert!(matches!(read(&file_with(cluster)), Err(MatroskaError::Corrupt(_))));
+        // A timestamp near the end of time: no overflow
+        let cluster = el(&[0x1F, 0x43, 0xB6, 0x75], &[el(&[0xE7], &[0x7F, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]), el(&[0xA3], &[0x81, 0x7F, 0xFF, 0, 9])].concat());
+        assert!(read(&file_with(cluster)).is_ok());
+        // Header stripping of a few bytes is read; one far larger than a frame's header is refused
+        let strip = |n: usize| el(&[0x62, 0x40], &el(&[0x50, 0x34], &[el(&[0x42, 0x54], &[3]), el(&[0x42, 0x55], &vec![7u8; n])].concat()));
+        let small = strip(4);
+        assert_eq!(read_encodings(&small, 0..small.len()).unwrap(), [7; 4]);
+        let large = strip(300);
+        assert!(read_encodings(&large, 0..large.len()).is_err());
         assert!(xiph_headers(&[2, 255]).is_none());
     }
 }

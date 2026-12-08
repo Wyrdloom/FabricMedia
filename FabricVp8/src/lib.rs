@@ -37,6 +37,10 @@ pub use picture::Picture;
 use predict::At;
 use tokens::Context;
 
+/// The most pixels a frame may have (8192 by 8192): a header can say up to 16383 by 16383, which would ask for
+/// gigabytes of reference frames before a single block was read.
+pub const MOST_PIXELS: usize = 8192 * 8192;
+
 /// Why a frame couldn't be decoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Vp8Error {
@@ -130,6 +134,9 @@ impl Decoder {
         let tag = header::frame_tag(data)?;
         if let Some(size) = tag.size {
             let (w, h) = (usize::from(size.width), usize::from(size.height));
+            if w * h > MOST_PIXELS {
+                return Err(Vp8Error::Unsupported("frames larger than 8192 by 8192 pixels"));
+            }
             if !self.have_key_frame || (w, h) != (self.width, self.height) {
                 self.resize(w, h);
             }
@@ -274,6 +281,15 @@ mod tests {
         let mut data = vec![raw as u8, (raw >> 8) as u8, (raw >> 16) as u8, 0x9d, 0x01, 0x2a, 16, 0, 16, 0];
         data.extend_from_slice(&first);
         data
+    }
+
+    #[test]
+    fn a_frame_too_large_to_make_is_refused_before_anything_is_made() {
+        let mut data = tiny_key_frame();
+        data[6..10].copy_from_slice(&[0xff, 0x3f, 0xff, 0x3f]);
+        let mut dec = Decoder::new();
+        assert_eq!(dec.decode(&data), Err(Vp8Error::Unsupported("frames larger than 8192 by 8192 pixels")));
+        assert!(dec.decode(&tiny_key_frame()).unwrap().is_some(), "and what comes next still decodes");
     }
 
     #[test]

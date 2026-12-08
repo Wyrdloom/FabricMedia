@@ -1,6 +1,6 @@
 [package]
 name = "fabric_mp4"
-version = "0.1.3"
+version = "0.1.4"
 license.workspace = true
 edition = "2024"
 description = "Fabric Media's MP4 and QuickTime (MOV) reader: tracks, their codecs, and each sample's place and time."

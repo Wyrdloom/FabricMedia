@@ -454,7 +454,10 @@ fn lpc(s: &mut [i64], coefficients: &[i64], shift: u32) {
 pub fn decode(data: &[u8]) -> Result<Audio, FlacError> {
     let mut reader = Reader::new(data)?;
     let info = reader.info;
-    let mut samples = Vec::with_capacity(info.total_frames as usize * usize::from(info.channels));
+    // (Room made ahead for what the header says, but never more than the data could plausibly hold: the header's a
+    // field of the file's, and a crafted one asked for half a terabyte)
+    let said = (info.total_frames as usize).saturating_mul(usize::from(info.channels));
+    let mut samples = Vec::with_capacity(said.min(data.len().saturating_mul(4)));
     while let Some(block) = reader.next_block() {
         samples.extend(block?);
     }
@@ -463,6 +466,17 @@ pub fn decode(data: &[u8]) -> Result<Audio, FlacError> {
 
 #[cfg(test)]
 mod tests {
+
+    /// A STREAMINFO claiming an enormous length makes no room for it ahead (it asked for 515 GB and aborted).
+    #[test]
+    fn a_claimed_length_makes_no_huge_room_ahead() {
+        let mut data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/stereo16_lpc.flac")).unwrap();
+        // STREAMINFO's total samples: the low 36 bits at bytes 21..26 of the file (after "fLaC" and the block header)
+        data[21] |= 0x0F;
+        data[22..26].copy_from_slice(&[0xFF; 4]);
+        assert!(decode(&data).is_ok_and(|a| !a.samples.is_empty()), "decoded as far as it goes");
+    }
+
     use super::*;
 
     /// A damaged stream's residuals and coefficients can be anything: predicting from them wraps rather than panics

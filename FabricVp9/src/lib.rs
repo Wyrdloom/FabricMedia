@@ -48,6 +48,10 @@ use picture::Frame;
 pub use picture::{Picture, Plane, Samples};
 use probs::{Counts, FrameModes, Probs};
 
+/// The most pixels a frame may have (8192 by 8192, past every VP9 level): a header can say up to 65536 by 65536,
+/// which would ask for many gigabytes before a single block was read.
+pub const MOST_PIXELS: usize = 8192 * 8192;
+
 /// Why a frame couldn't be decoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Vp9Error {
@@ -328,6 +332,11 @@ mod tests {
     /// A tiny key frame made by hand: 8x8, profile 0, no loop filter, quantizer 0 (lossless). Its compressed header
     /// and tile are all zeros: no updates, then one block, DC_PRED with no coefficients.
     fn tiny_key_frame() -> Vec<u8> {
+        key_frame_sized(7, 7)
+    }
+
+    /// The tiny key frame's header saying another size (each side less one, as written).
+    fn key_frame_sized(width: u32, height: u32) -> Vec<u8> {
         let mut b = Bits(Vec::new(), 0);
         b.put(2, 2)
             .put(2, 0)
@@ -338,8 +347,8 @@ mod tests {
         b.put(24, 0x49_83_42)
             .put(3, 1)
             .put(1, 0)
-            .put(16, 7)
-            .put(16, 7)
+            .put(16, width)
+            .put(16, height)
             .put(1, 0);
         b.put(1, 0).put(1, 0).put(2, 0);
         // Loop filter level 0, sharpness 0, no deltas; quantizer 0 with no deltas; no segmentation; one tile row
@@ -373,6 +382,17 @@ mod tests {
         // And shown again from slot 3 by a one-byte frame
         let again = dec.decode(&[0b1000_1011]).unwrap();
         assert_eq!(again, pics);
+    }
+
+    #[test]
+    fn a_frame_too_large_to_make_is_refused_before_anything_is_made() {
+        let mut dec = Decoder::new();
+        assert_eq!(
+            dec.decode(&key_frame_sized(16383, 16383)),
+            Err(Vp9Error::Unsupported("frames larger than 8192 by 8192 pixels"))
+        );
+        // And the decoder still decodes what comes next
+        assert_eq!(dec.decode(&tiny_key_frame()).unwrap().len(), 1);
     }
 
     #[test]

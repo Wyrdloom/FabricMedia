@@ -44,6 +44,11 @@ impl<'a> Bits<'a> {
         Bits { data, at: 0 }
     }
 
+    /// How many bits are left to read.
+    fn left(&self) -> usize {
+        (self.data.len() * 8).saturating_sub(self.at)
+    }
+
     fn read(&mut self, n: u32) -> Result<u32> {
         if n == 0 {
             return Ok(0);
@@ -83,6 +88,10 @@ fn float32_unpack(x: u32) -> f32 {
 
 /// The largest `r` with `r^dimensions <= entries`.
 fn lookup1_values(entries: u32, dimensions: u32) -> u32 {
+    // (No dimensions: every r would do, and the search never ended)
+    if dimensions == 0 {
+        return 0;
+    }
     let mut r = (entries as f64).powf(1.0 / f64::from(dimensions)).floor() as u32;
     while (r + 1).checked_pow(dimensions).is_some_and(|p| p <= entries) {
         r += 1;
@@ -92,6 +101,9 @@ fn lookup1_values(entries: u32, dimensions: u32) -> u32 {
     }
     r
 }
+
+/// The most values a codebook's vectors may hold together: far past any real encoder's (entries × dimensions).
+const MOST_VECTOR_VALUES: u64 = 1 << 24;
 
 /// A codebook: a Huffman tree over its entries, and their vectors when it has them.
 struct Codebook {
@@ -143,7 +155,18 @@ impl Codebook {
                 let delta = float32_unpack(b.read(32)?);
                 let value_bits = b.read(4)? + 1;
                 let sequence = b.bit()?;
+                // (A crafted codebook can't make a lookup with no dimensions, more values than its packet holds bits
+                // for, or vectors past what any real one has)
+                if dimensions == 0 {
+                    return Err(VorbisError::Corrupt("a codebook's lookup has no dimensions"));
+                }
+                if u64::from(entries) * dimensions as u64 > MOST_VECTOR_VALUES {
+                    return Err(VorbisError::Corrupt("a codebook's vectors are larger than any real one's"));
+                }
                 let values = if lookup == 1 { lookup1_values(entries, dimensions as u32) } else { entries * dimensions as u32 };
+                if u64::from(values) * u64::from(value_bits) > b.left() as u64 {
+                    return Err(VorbisError::Truncated);
+                }
                 let mut multiplicands = Vec::with_capacity(values as usize);
                 for _ in 0..values {
                     multiplicands.push(b.read(value_bits)? as f32);
@@ -806,13 +829,48 @@ pub fn decode_packets(packets: &[&[u8]], last_granule: Option<u64>) -> Result<Au
     }
     let channels = usize::from(decoder.channels);
     if let Some(total) = last_granule {
-        samples.truncate(total as usize * channels);
+        samples.truncate((total as usize).saturating_mul(channels));
     }
     Ok(Audio { sample_rate: decoder.sample_rate, channels: decoder.channels, samples })
 }
 
 #[cfg(test)]
 mod tests {
+
+    /// A crafted codebook ends with an error, not a hang (no dimensions with a lookup), an overflow, or an
+    /// allocation of terabytes.
+    #[test]
+    fn crafted_codebooks_are_errors() {
+        assert_eq!(lookup1_values(10, 0), 0, "no dimensions: no endless search");
+        // Writes bits little-end first, as Vorbis reads them
+        fn bits(fields: &[(u64, u32)]) -> Vec<u8> {
+            let mut out = Vec::new();
+            let mut at = 0usize;
+            for &(value, n) in fields {
+                for i in 0..n {
+                    if at / 8 >= out.len() {
+                        out.push(0);
+                    }
+                    if value >> i & 1 == 1 {
+                        out[at / 8] |= 1 << (at % 8);
+                    }
+                    at += 1;
+                }
+            }
+            out
+        }
+        // Sync, dimensions, entries, unordered and not sparse, one length of 1 each, then lookup `kind`
+        let book = |dimensions: u64, entries: u64, kind: u64| {
+            let mut fields = vec![(0x56_4342, 24), (dimensions, 16), (entries, 24), (0, 1), (0, 1)];
+            fields.extend(std::iter::repeat_n((0, 5), entries as usize));
+            fields.extend([(kind, 4), (0, 32), (0, 32), (0, 4), (0, 1)]);
+            bits(&fields)
+        };
+        assert!(Codebook::read(&mut Bits::new(&book(0, 4, 1))).is_err(), "no dimensions");
+        assert!(Codebook::read(&mut Bits::new(&book(65535, 70_000, 2))).is_err(), "terabytes of vectors");
+        assert!(Codebook::read(&mut Bits::new(&book(2, 4, 2))).is_err(), "values past its bits");
+    }
+
     use super::*;
 
     #[test]

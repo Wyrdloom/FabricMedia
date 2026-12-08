@@ -303,10 +303,10 @@ fn aac(codecs: &Codecs, setup: &[u8], frames: &[&[u8]]) -> Result<Audio, String>
 fn trim(audio: &mut Audio, start: f64, length: Option<f64>) {
     let channels = usize::from(audio.channels.max(1));
     let rate = f64::from(audio.sample_rate);
-    let skip = ((start * rate).round().max(0.0) as usize * channels).min(audio.samples.len());
+    let skip = ((start * rate).round().max(0.0) as usize).saturating_mul(channels).min(audio.samples.len());
     audio.samples.drain(..skip);
     if let Some(length) = length {
-        audio.samples.truncate((length * rate).round().max(0.0) as usize * channels);
+        audio.samples.truncate(((length * rate).round().max(0.0) as usize).saturating_mul(channels));
     }
 }
 

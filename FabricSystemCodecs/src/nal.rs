@@ -128,6 +128,23 @@ pub fn to_length_prefixed<'a>(units: impl IntoIterator<Item = &'a [u8]>) -> Vec<
     out
 }
 
+/// An `avcC` box's contents (AVCDecoderConfigurationRecord) for an SPS and a PPS, its frames' lengths four bytes:
+/// its profile, compatibility and level read from the SPS.
+pub fn avc_config(sps: &[u8], pps: &[u8]) -> Vec<u8> {
+    let at = |i: usize| sps.get(i).copied().unwrap_or(0);
+    let mut out = vec![1, at(1), at(2), at(3), 0xFF, 0xE1];
+    out.extend_from_slice(&(sps.len() as u16).to_be_bytes());
+    out.extend_from_slice(sps);
+    out.push(1);
+    out.extend_from_slice(&(pps.len() as u16).to_be_bytes());
+    out.extend_from_slice(pps);
+    // (High profiles and above carry their chroma format and bit depths: 4:2:0, 8 bits, no SPS extensions)
+    if matches!(at(1), 100 | 110 | 122 | 144) {
+        out.extend_from_slice(&[0xFD, 0xF8, 0xF8, 0]);
+    }
+    out
+}
+
 /// An H.264 unit's type (5 bits of its first byte: 7 SPS, 8 PPS, 5 an IDR slice).
 pub fn h264_type(unit: &[u8]) -> u8 {
     unit.first().map_or(0, |b| b & 0x1F)
@@ -178,6 +195,18 @@ mod tests {
         assert_eq!(length_prefixed(&[0, 0, 0, 9, 1], 4), None);
         assert_eq!(length_prefixed(&[1], 3), None);
         assert_eq!((h264_type(&[0x65]), hevc_type(&[0x40, 1]), hevc_type(&[0x26, 1])), (5, 32, 19));
+    }
+
+    /// An `avcC` made from an SPS and PPS reads back as them, with its profile and level from the SPS.
+    #[test]
+    fn avc_config_holds_its_parameter_sets() {
+        let (sps, pps) = ([0x67, 0x4D, 0x40, 0x1F, 0xAB], [0x68, 0xCE]);
+        let config = avc_config(&sps, &pps);
+        assert_eq!(&config[..4], [1, 0x4D, 0x40, 0x1F]);
+        assert_eq!(avcc(&config), Some(ParameterSets { length_size: 4, sets: vec![sps.to_vec(), pps.to_vec()] }));
+        let high = avc_config(&[0x67, 100, 0, 40], &pps);
+        assert_eq!(&high[high.len() - 4..], [0xFD, 0xF8, 0xF8, 0]);
+        assert_eq!(avcc(&high).unwrap().sets.len(), 2);
     }
 
     /// Damaged setups and frames refuse rather than panic, whatever their bytes.

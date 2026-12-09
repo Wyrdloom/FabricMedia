@@ -131,7 +131,7 @@ fn lib() -> Result<&'static Lib, String> {
 }
 
 /// How libraries are loaded and their functions found: the system's dynamic loader ([`Dl`]), or a stand-in in tests.
-trait Loader {
+pub(crate) trait Loader {
     /// A library loaded (never closed), or what the loader said of why it couldn't be.
     fn open(&self, name: &CStr) -> Result<*mut c_void, Option<String>>;
     /// A function of a library `open` loaded, or null when it has none of that name.
@@ -139,7 +139,7 @@ trait Loader {
 }
 
 /// The system's dynamic loader: `dlopen` and `dlsym`.
-struct Dl;
+pub(crate) struct Dl;
 
 impl Loader for Dl {
     fn open(&self, name: &CStr) -> Result<*mut c_void, Option<String>> {
@@ -190,7 +190,7 @@ fn load_with(loader: &dyn Loader, names: &[&str]) -> Result<Lib, String> {
 /// A symbol as the function pointer type `T` it is.
 ///
 /// SAFETY: `T` is a function pointer whose signature is the symbol's.
-unsafe fn function<T: Copy>(f: *mut c_void) -> T {
+pub(crate) unsafe fn function<T: Copy>(f: *mut c_void) -> T {
     assert_eq!(std::mem::size_of::<T>(), std::mem::size_of::<*mut c_void>());
     // SAFETY: a function pointer is the size of a data pointer here (checked), and `f` is the function.
     unsafe { std::mem::transmute_copy(&f) }

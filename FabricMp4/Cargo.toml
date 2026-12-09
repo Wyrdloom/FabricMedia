@@ -1,9 +1,9 @@
 [package]
 name = "fabric_mp4"
-version = "0.1.4"
+version = "0.1.5"
 license.workspace = true
 edition = "2024"
-description = "Fabric Media's MP4 and QuickTime (MOV) reader: tracks, their codecs, and each sample's place and time."
+description = "Fabric Media's MP4 and QuickTime (MOV) reader and MP4 writer: tracks, their codecs, and each sample's place and time."
 repository = "https://github.com/Wyrdloom/FabricMedia"
 keywords = ["mp4", "mov", "container", "demuxer", "isobmff"]
 categories = ["multimedia"]

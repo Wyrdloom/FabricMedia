@@ -14,23 +14,32 @@
 //! decoded to interleaved `f32` samples.
 
 pub mod aac;
+pub mod encode;
 pub mod nal;
 pub mod yuv;
+
+pub use encode::{AudioSettings, EncodedSound, Packet, VideoEncoder, VideoSettings, encode_aac};
 
 #[cfg(all(unix, not(target_vendor = "apple")))]
 mod ffmpeg;
 #[cfg(all(unix, not(target_vendor = "apple")))]
 use ffmpeg as system;
+#[cfg(all(unix, not(target_vendor = "apple")))]
+mod ffmpeg_encode;
 
 #[cfg(windows)]
 mod media_foundation;
 #[cfg(windows)]
 use media_foundation as system;
+#[cfg(any(windows, test))]
+mod media_foundation_encode;
 
 #[cfg(target_os = "macos")]
 mod apple;
 #[cfg(target_os = "macos")]
 use apple as system;
+#[cfg(any(target_os = "macos", test))]
+mod apple_encode;
 
 #[cfg(not(any(windows, unix)))]
 mod system {

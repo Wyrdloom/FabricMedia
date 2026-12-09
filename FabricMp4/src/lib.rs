@@ -3,8 +3,13 @@
 //! sample, from the sample tables (`stts`, `ctts`, `stsc`, `stsz`/`stz2`, `stco`/`co64`, `stss`). What a sample holds
 //! is its codec's (FLAC, AAC, Opus, H.264, ...). A fragmented file's samples (in `moof` boxes after the movie, as
 //! streaming and recording write them, with `mvex`'s defaults) follow those of the tables.
+//!
+//! [`Mp4Writer`] writes them too: H.264 video and AAC sound, as a recorder makes them.
 
 use std::fmt;
+
+mod writer;
+pub use writer::{AudioTrack, Colour, Mp4Writer, VideoTrack};
 
 /// Why an MP4 file couldn't be read.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -14,20 +14,20 @@ use crate::{CodecError, Picture, Sound, VideoCodec};
 use std::ffi::c_void;
 use std::sync::Mutex;
 
-type OsStatus = i32;
-type CfRef = *const c_void;
+pub(crate) type OsStatus = i32;
+pub(crate) type CfRef = *const c_void;
 
 #[repr(C)]
 #[derive(Clone, Copy)]
-struct CmTime {
-    value: i64,
-    timescale: i32,
-    flags: u32,
-    epoch: i64,
+pub(crate) struct CmTime {
+    pub(crate) value: i64,
+    pub(crate) timescale: i32,
+    pub(crate) flags: u32,
+    pub(crate) epoch: i64,
 }
 
 /// kCMTimeFlags_Valid.
-const TIME_VALID: u32 = 1;
+pub(crate) const TIME_VALID: u32 = 1;
 const NO_TIME: CmTime = CmTime { value: 0, timescale: 0, flags: 0, epoch: 0 };
 
 #[repr(C)]
@@ -47,17 +47,23 @@ struct OutputCallbackRecord {
 
 /// A Core Foundation struct only taken the address of.
 #[repr(C)]
-struct Opaque {
+pub(crate) struct Opaque {
     _private: [u8; 0],
 }
 
 #[link(name = "CoreFoundation", kind = "framework")]
 unsafe extern "C" {
-    static kCFTypeDictionaryKeyCallBacks: Opaque;
-    static kCFTypeDictionaryValueCallBacks: Opaque;
-    fn CFRelease(cf: CfRef);
-    fn CFDictionaryCreate(allocator: CfRef, keys: *const CfRef, values: *const CfRef, count: isize, key_callbacks: *const Opaque, value_callbacks: *const Opaque) -> CfRef;
-    fn CFNumberCreate(allocator: CfRef, kind: isize, value: *const c_void) -> CfRef;
+    pub(crate) static kCFTypeDictionaryKeyCallBacks: Opaque;
+    pub(crate) static kCFTypeDictionaryValueCallBacks: Opaque;
+    pub(crate) fn CFRelease(cf: CfRef);
+    pub(crate) fn CFDictionaryCreate(allocator: CfRef, keys: *const CfRef, values: *const CfRef, count: isize, key_callbacks: *const Opaque, value_callbacks: *const Opaque) -> CfRef;
+    pub(crate) fn CFNumberCreate(allocator: CfRef, kind: isize, value: *const c_void) -> CfRef;
+    // (The encoder's: CFNumber.h's booleans, and CFBase.h's type IDs to tell one before it's read)
+    pub(crate) static kCFBooleanTrue: CfRef;
+    pub(crate) static kCFBooleanFalse: CfRef;
+    pub(crate) fn CFBooleanGetValue(boolean: CfRef) -> u8;
+    pub(crate) fn CFBooleanGetTypeID() -> usize;
+    pub(crate) fn CFGetTypeID(cf: CfRef) -> usize;
 }
 
 #[link(name = "CoreMedia", kind = "framework")]
@@ -67,18 +73,41 @@ unsafe extern "C" {
     fn CMBlockBufferCreateWithMemoryBlock(structure_allocator: CfRef, memory: *mut c_void, length: usize, block_allocator: CfRef, custom_source: *const c_void, offset: usize, data_length: usize, flags: u32, out: *mut CfRef) -> OsStatus;
     fn CMBlockBufferReplaceDataBytes(source: *const c_void, destination: CfRef, offset: usize, length: usize) -> OsStatus;
     fn CMSampleBufferCreateReady(allocator: CfRef, data: CfRef, format: CfRef, samples: isize, timings: isize, timing: *const SampleTimingInfo, sizes_count: isize, sizes: *const usize, out: *mut CfRef) -> OsStatus;
+    // (The encoder's: CMTime.h's invalid time, CMSampleBuffer.h's getters (each lends, never retains),
+    // CMBlockBuffer.h's copy, and CMFormatDescription.h's parameter sets)
+    pub(crate) static kCMTimeInvalid: CmTime;
+    pub(crate) fn CMSampleBufferGetDataBuffer(sample: CfRef) -> CfRef;
+    pub(crate) fn CMSampleBufferGetFormatDescription(sample: CfRef) -> CfRef;
+    pub(crate) fn CMBlockBufferGetDataLength(buffer: CfRef) -> usize;
+    pub(crate) fn CMBlockBufferCopyDataBytes(source: CfRef, offset: usize, length: usize, destination: *mut c_void) -> OsStatus;
+    pub(crate) fn CMVideoFormatDescriptionGetH264ParameterSetAtIndex(format: CfRef, index: usize, set_out: *mut *const u8, size_out: *mut usize, count_out: *mut usize, nal_unit_header_length_out: *mut i32) -> OsStatus;
 }
 
 #[link(name = "CoreVideo", kind = "framework")]
 unsafe extern "C" {
-    static kCVPixelBufferPixelFormatTypeKey: CfRef;
-    fn CVPixelBufferLockBaseAddress(buffer: CfRef, flags: u64) -> i32;
-    fn CVPixelBufferUnlockBaseAddress(buffer: CfRef, flags: u64) -> i32;
+    pub(crate) static kCVPixelBufferPixelFormatTypeKey: CfRef;
+    pub(crate) fn CVPixelBufferLockBaseAddress(buffer: CfRef, flags: u64) -> i32;
+    pub(crate) fn CVPixelBufferUnlockBaseAddress(buffer: CfRef, flags: u64) -> i32;
     fn CVPixelBufferGetWidth(buffer: CfRef) -> usize;
     fn CVPixelBufferGetHeight(buffer: CfRef) -> usize;
     fn CVPixelBufferGetBytesPerRow(buffer: CfRef) -> usize;
     fn CVPixelBufferGetBaseAddress(buffer: CfRef) -> *mut c_void;
     fn CVPixelBufferGetPixelFormatType(buffer: CfRef) -> u32;
+    // (The encoder's: CVPixelBuffer.h's attribute keys and planes, CVPixelBufferPool.h's buffers, and
+    // CVImageBuffer.h's BT.709 values, which VideoToolbox's colour properties take)
+    pub(crate) static kCVPixelBufferWidthKey: CfRef;
+    pub(crate) static kCVPixelBufferHeightKey: CfRef;
+    pub(crate) static kCVPixelBufferIOSurfacePropertiesKey: CfRef;
+    pub(crate) static kCVImageBufferColorPrimaries_ITU_R_709_2: CfRef;
+    pub(crate) static kCVImageBufferTransferFunction_ITU_R_709_2: CfRef;
+    pub(crate) static kCVImageBufferYCbCrMatrix_ITU_R_709_2: CfRef;
+    pub(crate) fn CVPixelBufferCreate(allocator: CfRef, width: usize, height: usize, format: u32, attributes: CfRef, out: *mut CfRef) -> i32;
+    pub(crate) fn CVPixelBufferPoolCreatePixelBuffer(allocator: CfRef, pool: CfRef, out: *mut CfRef) -> i32;
+    pub(crate) fn CVPixelBufferGetPlaneCount(buffer: CfRef) -> usize;
+    pub(crate) fn CVPixelBufferGetWidthOfPlane(buffer: CfRef, plane: usize) -> usize;
+    pub(crate) fn CVPixelBufferGetHeightOfPlane(buffer: CfRef, plane: usize) -> usize;
+    pub(crate) fn CVPixelBufferGetBytesPerRowOfPlane(buffer: CfRef, plane: usize) -> usize;
+    pub(crate) fn CVPixelBufferGetBaseAddressOfPlane(buffer: CfRef, plane: usize) -> *mut c_void;
 }
 
 #[link(name = "VideoToolbox", kind = "framework")]
@@ -88,12 +117,37 @@ unsafe extern "C" {
     fn VTDecompressionSessionFinishDelayedFrames(session: CfRef) -> OsStatus;
     fn VTDecompressionSessionWaitForAsynchronousFrames(session: CfRef) -> OsStatus;
     fn VTDecompressionSessionInvalidate(session: CfRef);
+    // (The encoder's: VTCompressionSession.h, VTSession.h, and VTCompressionProperties.h's keys and values)
+    pub(crate) fn VTCompressionSessionCreate(allocator: CfRef, width: i32, height: i32, codec: u32, encoder_specification: CfRef, source_attributes: CfRef, compressed_data_allocator: CfRef, callback: Option<CompressionOutputCallback>, refcon: *mut c_void, out: *mut CfRef) -> OsStatus;
+    pub(crate) fn VTCompressionSessionPrepareToEncodeFrames(session: CfRef) -> OsStatus;
+    pub(crate) fn VTCompressionSessionGetPixelBufferPool(session: CfRef) -> CfRef;
+    pub(crate) fn VTCompressionSessionEncodeFrame(session: CfRef, image: CfRef, presentation: CmTime, duration: CmTime, frame_properties: CfRef, frame_refcon: *mut c_void, info_out: *mut u32) -> OsStatus;
+    pub(crate) fn VTCompressionSessionCompleteFrames(session: CfRef, until: CmTime) -> OsStatus;
+    pub(crate) fn VTCompressionSessionInvalidate(session: CfRef);
+    pub(crate) fn VTSessionSetProperty(session: CfRef, key: CfRef, value: CfRef) -> OsStatus;
+    pub(crate) fn VTSessionCopyProperty(session: CfRef, key: CfRef, allocator: CfRef, value_out: *mut c_void) -> OsStatus;
+    pub(crate) static kVTVideoEncoderSpecification_EnableHardwareAcceleratedVideoEncoder: CfRef;
+    pub(crate) static kVTCompressionPropertyKey_UsingHardwareAcceleratedVideoEncoder: CfRef;
+    pub(crate) static kVTCompressionPropertyKey_RealTime: CfRef;
+    pub(crate) static kVTCompressionPropertyKey_ProfileLevel: CfRef;
+    pub(crate) static kVTCompressionPropertyKey_AverageBitRate: CfRef;
+    pub(crate) static kVTCompressionPropertyKey_MaxKeyFrameInterval: CfRef;
+    pub(crate) static kVTCompressionPropertyKey_AllowFrameReordering: CfRef;
+    pub(crate) static kVTCompressionPropertyKey_ExpectedFrameRate: CfRef;
+    pub(crate) static kVTCompressionPropertyKey_ColorPrimaries: CfRef;
+    pub(crate) static kVTCompressionPropertyKey_TransferFunction: CfRef;
+    pub(crate) static kVTCompressionPropertyKey_YCbCrMatrix: CfRef;
+    pub(crate) static kVTProfileLevel_H264_High_AutoLevel: CfRef;
 }
+
+/// VTCompressionOutputCallback (VTCompressionSession.h): the session's refcon, the frame's, its status, its
+/// VTEncodeInfoFlags, and its CMSampleBuffer (lent for the call; null when the frame was dropped or failed).
+pub(crate) type CompressionOutputCallback = extern "C" fn(refcon: *mut c_void, frame_refcon: *mut c_void, status: OsStatus, flags: u32, sample: CfRef);
 
 /// kCVPixelFormatType_32BGRA ('BGRA'), kCFNumberSInt32Type, kCVPixelBufferLock_ReadOnly,
 /// kCMBlockBufferAssureMemoryNowFlag.
 const PIXEL_FORMAT_BGRA: u32 = 0x4247_5241;
-const NUMBER_SINT32: isize = 3;
+pub(crate) const NUMBER_SINT32: isize = 3;
 const LOCK_READ_ONLY: u64 = 1;
 const BLOCK_ASSURE_MEMORY_NOW: u32 = 1;
 
@@ -182,12 +236,17 @@ static SYSTEM: Api = Api {
 };
 
 /// A Core Foundation object, released when dropped.
-struct Cf {
+pub(crate) struct Cf {
     api: &'static Api,
-    cf: CfRef,
+    pub(crate) cf: CfRef,
 }
 
 impl Cf {
+    /// One reference to `cf` (or none, when it's null), given back to the frameworks' own CFRelease when dropped.
+    pub(crate) fn owned(cf: CfRef) -> Cf {
+        Cf { api: &SYSTEM, cf }
+    }
+
     /// None yet, for a function to give one.
     fn null(api: &'static Api) -> Cf {
         Cf { api, cf: std::ptr::null() }
@@ -203,7 +262,7 @@ impl Drop for Cf {
     }
 }
 
-fn check(what: &str, status: OsStatus) -> Result<(), CodecError> {
+pub(crate) fn check(what: &str, status: OsStatus) -> Result<(), CodecError> {
     if status != 0 { Err(CodecError::Decode(format!("{what} failed (OSStatus {status})."))) } else { Ok(()) }
 }
 
@@ -400,55 +459,57 @@ impl Video {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
-struct StreamDescription {
-    sample_rate: f64,
-    format_id: u32,
-    format_flags: u32,
-    bytes_per_packet: u32,
-    frames_per_packet: u32,
-    bytes_per_frame: u32,
-    channels_per_frame: u32,
-    bits_per_channel: u32,
-    reserved: u32,
+pub(crate) struct StreamDescription {
+    pub(crate) sample_rate: f64,
+    pub(crate) format_id: u32,
+    pub(crate) format_flags: u32,
+    pub(crate) bytes_per_packet: u32,
+    pub(crate) frames_per_packet: u32,
+    pub(crate) bytes_per_frame: u32,
+    pub(crate) channels_per_frame: u32,
+    pub(crate) bits_per_channel: u32,
+    pub(crate) reserved: u32,
 }
 
 #[repr(C)]
-struct AudioBuffer {
-    channels: u32,
-    size: u32,
-    data: *mut c_void,
+pub(crate) struct AudioBuffer {
+    pub(crate) channels: u32,
+    pub(crate) size: u32,
+    pub(crate) data: *mut c_void,
 }
 
 #[repr(C)]
-struct AudioBufferList {
-    count: u32,
-    buffers: [AudioBuffer; 1],
+pub(crate) struct AudioBufferList {
+    pub(crate) count: u32,
+    pub(crate) buffers: [AudioBuffer; 1],
 }
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq)]
-struct PacketDescription {
-    start_offset: i64,
-    variable_frames: u32,
-    size: u32,
+pub(crate) struct PacketDescription {
+    pub(crate) start_offset: i64,
+    pub(crate) variable_frames: u32,
+    pub(crate) size: u32,
 }
 
-type InputProc = extern "C" fn(converter: CfRef, packets: *mut u32, data: *mut AudioBufferList, descriptions: *mut *mut PacketDescription, user: *mut c_void) -> OsStatus;
+pub(crate) type InputProc = extern "C" fn(converter: CfRef, packets: *mut u32, data: *mut AudioBufferList, descriptions: *mut *mut PacketDescription, user: *mut c_void) -> OsStatus;
 
 #[link(name = "AudioToolbox", kind = "framework")]
 unsafe extern "C" {
     fn AudioFormatGetProperty(property: u32, specifier_size: u32, specifier: *const c_void, size: *mut u32, data: *mut c_void) -> OsStatus;
-    fn AudioConverterNew(from: *const StreamDescription, to: *const StreamDescription, out: *mut CfRef) -> OsStatus;
+    pub(crate) fn AudioConverterNew(from: *const StreamDescription, to: *const StreamDescription, out: *mut CfRef) -> OsStatus;
     fn AudioConverterDispose(converter: CfRef) -> OsStatus;
-    fn AudioConverterSetProperty(converter: CfRef, property: u32, size: u32, data: *const c_void) -> OsStatus;
-    fn AudioConverterGetProperty(converter: CfRef, property: u32, size: *mut u32, data: *mut c_void) -> OsStatus;
-    fn AudioConverterFillComplexBuffer(converter: CfRef, input: InputProc, user: *mut c_void, packets: *mut u32, output: *mut AudioBufferList, descriptions: *mut PacketDescription) -> OsStatus;
+    pub(crate) fn AudioConverterSetProperty(converter: CfRef, property: u32, size: u32, data: *const c_void) -> OsStatus;
+    pub(crate) fn AudioConverterGetProperty(converter: CfRef, property: u32, size: *mut u32, data: *mut c_void) -> OsStatus;
+    /// (The encoder's: the size of a property, as the magic cookie's)
+    pub(crate) fn AudioConverterGetPropertyInfo(converter: CfRef, property: u32, size: *mut u32, writable: *mut u8) -> OsStatus;
+    pub(crate) fn AudioConverterFillComplexBuffer(converter: CfRef, input: InputProc, user: *mut c_void, packets: *mut u32, output: *mut AudioBufferList, descriptions: *mut PacketDescription) -> OsStatus;
 }
 
 /// 'aac ', 'lpcm', kAudioFormatFlagIsFloat | kAudioFormatFlagIsPacked, 'fmti', 'dmgc', 'acod'.
-const FORMAT_AAC: u32 = 0x6161_6320;
-const FORMAT_LINEAR_PCM: u32 = 0x6C70_636D;
-const FLOAT_PACKED: u32 = 1 | 8;
+pub(crate) const FORMAT_AAC: u32 = 0x6161_6320;
+pub(crate) const FORMAT_LINEAR_PCM: u32 = 0x6C70_636D;
+pub(crate) const FLOAT_PACKED: u32 = 1 | 8;
 const PROPERTY_FORMAT_INFO: u32 = 0x666D_7469;
 const PROPERTY_MAGIC_COOKIE: u32 = 0x646D_6763;
 const PROPERTY_OUTPUT_DESCRIPTION: u32 = 0x6163_6F64;
@@ -484,9 +545,16 @@ extern "C" fn feed(_converter: CfRef, packets: *mut u32, data: *mut AudioBufferL
 }
 
 /// An AudioConverter, disposed of when dropped.
-struct Converter {
+pub(crate) struct Converter {
     api: &'static Api,
-    converter: CfRef,
+    pub(crate) converter: CfRef,
+}
+
+impl Converter {
+    /// None yet, for AudioConverterNew to give one, disposed of by the frameworks' own AudioConverterDispose.
+    pub(crate) fn none() -> Converter {
+        Converter { api: &SYSTEM, converter: std::ptr::null() }
+    }
 }
 
 impl Drop for Converter {

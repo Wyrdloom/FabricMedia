@@ -15,61 +15,61 @@ use crate::yuv::{self, Layout, Matrix, Yuv};
 use crate::{CodecError, Picture, Sound, VideoCodec};
 use std::ffi::c_void;
 
-type HResult = i32;
+pub(crate) type HResult = i32;
 
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Guid(u32, u16, u16, [u8; 8]);
+pub(crate) struct Guid(pub(crate) u32, pub(crate) u16, pub(crate) u16, pub(crate) [u8; 8]);
 
 /// A media type GUID: a FourCC or WAVE_FORMAT number, then MFVideoFormat_Base's tail (mfapi.h).
-const fn media(format: u32) -> Guid {
+pub(crate) const fn media(format: u32) -> Guid {
     Guid(format, 0x0000, 0x0010, [0x80, 0x00, 0x00, 0xaa, 0x00, 0x38, 0x9b, 0x71])
 }
 
-const IID_MF_TRANSFORM: Guid = Guid(0xbf94c121, 0x5b05, 0x4e6f, [0x80, 0x00, 0xba, 0x59, 0x89, 0x61, 0x41, 0x4d]);
+pub(crate) const IID_MF_TRANSFORM: Guid = Guid(0xbf94c121, 0x5b05, 0x4e6f, [0x80, 0x00, 0xba, 0x59, 0x89, 0x61, 0x41, 0x4d]);
 const CLSID_H264_DECODER: Guid = Guid(0x62ce7e72, 0x4c71, 0x4d20, [0xb1, 0x5d, 0x45, 0x28, 0x31, 0xa8, 0x7d, 0x9d]);
 const CLSID_HEVC_DECODER: Guid = Guid(0x420a51a3, 0xd605, 0x430c, [0xb4, 0xfc, 0x45, 0x27, 0x4f, 0xa6, 0xc5, 0x62]);
 const CLSID_AAC_DECODER: Guid = Guid(0x32d186a7, 0x218f, 0x4c75, [0x88, 0x76, 0xdd, 0x77, 0x27, 0x3a, 0x89, 0x99]);
 
-const MF_MT_MAJOR_TYPE: Guid = Guid(0x48eba18e, 0xf8c9, 0x4687, [0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9, 0x6a, 0x8f]);
-const MF_MT_SUBTYPE: Guid = Guid(0xf7e34c9a, 0x42e8, 0x4714, [0xb7, 0x4b, 0xcb, 0x29, 0xd7, 0x2c, 0x35, 0xe5]);
-const MF_MT_FRAME_SIZE: Guid = Guid(0x1652c33d, 0xd6b2, 0x4012, [0xb8, 0x34, 0x72, 0x03, 0x08, 0x49, 0xa3, 0x7d]);
+pub(crate) const MF_MT_MAJOR_TYPE: Guid = Guid(0x48eba18e, 0xf8c9, 0x4687, [0xbf, 0x11, 0x0a, 0x74, 0xc9, 0xf9, 0x6a, 0x8f]);
+pub(crate) const MF_MT_SUBTYPE: Guid = Guid(0xf7e34c9a, 0x42e8, 0x4714, [0xb7, 0x4b, 0xcb, 0x29, 0xd7, 0x2c, 0x35, 0xe5]);
+pub(crate) const MF_MT_FRAME_SIZE: Guid = Guid(0x1652c33d, 0xd6b2, 0x4012, [0xb8, 0x34, 0x72, 0x03, 0x08, 0x49, 0xa3, 0x7d]);
 const MF_MT_DEFAULT_STRIDE: Guid = Guid(0x644b4e48, 0x1e02, 0x4516, [0xb0, 0xeb, 0xc0, 0x1c, 0xa9, 0xd4, 0x9a, 0xc6]);
 const MF_MT_MINIMUM_DISPLAY_APERTURE: Guid = Guid(0xd7388766, 0x18fe, 0x48c6, [0xa1, 0x77, 0xee, 0x89, 0x48, 0x67, 0xc8, 0xc4]);
-const MF_MT_YUV_MATRIX: Guid = Guid(0x3e23d450, 0x2c75, 0x4d25, [0xa0, 0x0e, 0xb9, 0x16, 0x70, 0xd1, 0x23, 0x27]);
-const MF_MT_VIDEO_NOMINAL_RANGE: Guid = Guid(0xc21b8ee5, 0xb956, 0x4071, [0x8d, 0xaf, 0x32, 0x5e, 0xdf, 0x5c, 0xab, 0x11]);
-const MF_MT_AUDIO_NUM_CHANNELS: Guid = Guid(0x37e48bf5, 0x645e, 0x4c5b, [0x89, 0xde, 0xad, 0xa9, 0xe2, 0x9b, 0x69, 0x6a]);
-const MF_MT_AUDIO_SAMPLES_PER_SECOND: Guid = Guid(0x5faeeae7, 0x0290, 0x4c31, [0x9e, 0x8a, 0xc5, 0x34, 0xf6, 0x8d, 0x9d, 0xba]);
-const MF_MT_AUDIO_BITS_PER_SAMPLE: Guid = Guid(0xf2deb57f, 0x40fa, 0x4764, [0xaa, 0x33, 0xed, 0x4f, 0x2d, 0x1f, 0xf6, 0x69]);
-const MF_MT_AAC_PAYLOAD_TYPE: Guid = Guid(0xbfbabe79, 0x7434, 0x4d1c, [0x94, 0xf0, 0x72, 0xa3, 0xb9, 0xe1, 0x71, 0x88]);
-const MF_MT_USER_DATA: Guid = Guid(0xb6bc765f, 0x4c3b, 0x40a4, [0xbd, 0x51, 0x25, 0x35, 0xb6, 0x6f, 0xe0, 0x9d]);
+pub(crate) const MF_MT_YUV_MATRIX: Guid = Guid(0x3e23d450, 0x2c75, 0x4d25, [0xa0, 0x0e, 0xb9, 0x16, 0x70, 0xd1, 0x23, 0x27]);
+pub(crate) const MF_MT_VIDEO_NOMINAL_RANGE: Guid = Guid(0xc21b8ee5, 0xb956, 0x4071, [0x8d, 0xaf, 0x32, 0x5e, 0xdf, 0x5c, 0xab, 0x11]);
+pub(crate) const MF_MT_AUDIO_NUM_CHANNELS: Guid = Guid(0x37e48bf5, 0x645e, 0x4c5b, [0x89, 0xde, 0xad, 0xa9, 0xe2, 0x9b, 0x69, 0x6a]);
+pub(crate) const MF_MT_AUDIO_SAMPLES_PER_SECOND: Guid = Guid(0x5faeeae7, 0x0290, 0x4c31, [0x9e, 0x8a, 0xc5, 0x34, 0xf6, 0x8d, 0x9d, 0xba]);
+pub(crate) const MF_MT_AUDIO_BITS_PER_SAMPLE: Guid = Guid(0xf2deb57f, 0x40fa, 0x4764, [0xaa, 0x33, 0xed, 0x4f, 0x2d, 0x1f, 0xf6, 0x69]);
+pub(crate) const MF_MT_AAC_PAYLOAD_TYPE: Guid = Guid(0xbfbabe79, 0x7434, 0x4d1c, [0x94, 0xf0, 0x72, 0xa3, 0xb9, 0xe1, 0x71, 0x88]);
+pub(crate) const MF_MT_USER_DATA: Guid = Guid(0xb6bc765f, 0x4c3b, 0x40a4, [0xbd, 0x51, 0x25, 0x35, 0xb6, 0x6f, 0xe0, 0x9d]);
 
-const MEDIA_TYPE_VIDEO: Guid = media(0x7364_6976);
-const MEDIA_TYPE_AUDIO: Guid = media(0x7364_7561);
-const FORMAT_H264: Guid = media(u32::from_le_bytes(*b"H264"));
+pub(crate) const MEDIA_TYPE_VIDEO: Guid = media(0x7364_6976);
+pub(crate) const MEDIA_TYPE_AUDIO: Guid = media(0x7364_7561);
+pub(crate) const FORMAT_H264: Guid = media(u32::from_le_bytes(*b"H264"));
 const FORMAT_HEVC: Guid = media(u32::from_le_bytes(*b"HEVC"));
-const FORMAT_NV12: Guid = media(u32::from_le_bytes(*b"NV12"));
+pub(crate) const FORMAT_NV12: Guid = media(u32::from_le_bytes(*b"NV12"));
 const FORMAT_P010: Guid = media(u32::from_le_bytes(*b"P010"));
 /// WAVE_FORMAT_MPEG_HEAAC, and WAVE_FORMAT_IEEE_FLOAT.
-const FORMAT_AAC: Guid = media(0x1610);
+pub(crate) const FORMAT_AAC: Guid = media(0x1610);
 const FORMAT_FLOAT: Guid = media(0x0003);
 
 const COINIT_MULTITHREADED: u32 = 0;
-const CLSCTX_INPROC_SERVER: u32 = 1;
+pub(crate) const CLSCTX_INPROC_SERVER: u32 = 1;
 const RPC_E_CHANGED_MODE: HResult = 0x8001_0106_u32 as i32;
 /// MF_VERSION (MF_SDK_VERSION 2 << 16 | MF_API_VERSION 0x70), and MFSTARTUP_LITE (no sockets).
-const MF_VERSION: u32 = 0x0002_0070;
-const MFSTARTUP_LITE: u32 = 1;
-const MF_E_NOTACCEPTING: HResult = 0xC00D_36B5_u32 as i32;
-const MF_E_TRANSFORM_NEED_MORE_INPUT: HResult = 0xC00D_6D72_u32 as i32;
-const MF_E_TRANSFORM_STREAM_CHANGE: HResult = 0xC00D_6D61_u32 as i32;
-const MF_E_NO_MORE_TYPES: HResult = 0xC00D_36B9_u32 as i32;
+pub(crate) const MF_VERSION: u32 = 0x0002_0070;
+pub(crate) const MFSTARTUP_LITE: u32 = 1;
+pub(crate) const MF_E_NOTACCEPTING: HResult = 0xC00D_36B5_u32 as i32;
+pub(crate) const MF_E_TRANSFORM_NEED_MORE_INPUT: HResult = 0xC00D_6D72_u32 as i32;
+pub(crate) const MF_E_TRANSFORM_STREAM_CHANGE: HResult = 0xC00D_6D61_u32 as i32;
+pub(crate) const MF_E_NO_MORE_TYPES: HResult = 0xC00D_36B9_u32 as i32;
 const MFT_MESSAGE_COMMAND_FLUSH: u32 = 0;
-const MFT_MESSAGE_COMMAND_DRAIN: u32 = 1;
-const MFT_MESSAGE_NOTIFY_BEGIN_STREAMING: u32 = 0x1000_0000;
-const MFT_MESSAGE_NOTIFY_START_OF_STREAM: u32 = 0x1000_0003;
-const MFT_OUTPUT_STREAM_PROVIDES_SAMPLES: u32 = 0x100;
-const MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES: u32 = 0x200;
+pub(crate) const MFT_MESSAGE_COMMAND_DRAIN: u32 = 1;
+pub(crate) const MFT_MESSAGE_NOTIFY_BEGIN_STREAMING: u32 = 0x1000_0000;
+pub(crate) const MFT_MESSAGE_NOTIFY_START_OF_STREAM: u32 = 0x1000_0003;
+pub(crate) const MFT_OUTPUT_STREAM_PROVIDES_SAMPLES: u32 = 0x100;
+pub(crate) const MFT_OUTPUT_STREAM_CAN_PROVIDE_SAMPLES: u32 = 0x200;
 
 #[link(name = "ole32")]
 unsafe extern "system" {
@@ -89,19 +89,19 @@ unsafe extern "system" {
 
 /// The system functions this calls, Windows' own ([`SYSTEM`]) or a test's. Everything else is reached through the
 /// COM objects these give, so a test's own objects stand in for the rest.
-struct Api {
-    co_initialize_ex: unsafe extern "system" fn(*mut c_void, u32) -> HResult,
-    co_uninitialize: unsafe extern "system" fn(),
-    co_create_instance: unsafe extern "system" fn(*const Guid, *mut c_void, u32, *const Guid, *mut *mut c_void) -> HResult,
-    mf_startup: unsafe extern "system" fn(u32, u32) -> HResult,
-    mf_shutdown: unsafe extern "system" fn() -> HResult,
-    mf_create_media_type: unsafe extern "system" fn(*mut *mut c_void) -> HResult,
-    mf_create_sample: unsafe extern "system" fn(*mut *mut c_void) -> HResult,
-    mf_create_memory_buffer: unsafe extern "system" fn(u32, *mut *mut c_void) -> HResult,
+pub(crate) struct Api {
+    pub(crate) co_initialize_ex: unsafe extern "system" fn(*mut c_void, u32) -> HResult,
+    pub(crate) co_uninitialize: unsafe extern "system" fn(),
+    pub(crate) co_create_instance: unsafe extern "system" fn(*const Guid, *mut c_void, u32, *const Guid, *mut *mut c_void) -> HResult,
+    pub(crate) mf_startup: unsafe extern "system" fn(u32, u32) -> HResult,
+    pub(crate) mf_shutdown: unsafe extern "system" fn() -> HResult,
+    pub(crate) mf_create_media_type: unsafe extern "system" fn(*mut *mut c_void) -> HResult,
+    pub(crate) mf_create_sample: unsafe extern "system" fn(*mut *mut c_void) -> HResult,
+    pub(crate) mf_create_memory_buffer: unsafe extern "system" fn(u32, *mut *mut c_void) -> HResult,
 }
 
 /// Windows' own.
-static SYSTEM: Api = Api {
+pub(crate) static SYSTEM: Api = Api {
     co_initialize_ex: CoInitializeEx,
     co_uninitialize: CoUninitialize,
     co_create_instance: CoCreateInstance,
@@ -113,128 +113,179 @@ static SYSTEM: Api = Api {
 };
 
 #[repr(C)]
-struct Unknown {
-    query_interface: usize,
-    add_ref: usize,
-    release: unsafe extern "system" fn(*mut c_void) -> u32,
+pub(crate) struct Unknown {
+    pub(crate) query_interface: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HResult,
+    pub(crate) add_ref: usize,
+    pub(crate) release: unsafe extern "system" fn(*mut c_void) -> u32,
 }
 
 /// IMFAttributes, which IMFMediaType and IMFSample start with.
 #[repr(C)]
-struct AttributesVtbl {
-    base: Unknown,
-    get_item: usize,
-    get_item_type: usize,
-    compare_item: usize,
-    compare: usize,
-    get_uint32: unsafe extern "system" fn(*mut c_void, *const Guid, *mut u32) -> HResult,
-    get_uint64: unsafe extern "system" fn(*mut c_void, *const Guid, *mut u64) -> HResult,
-    get_double: usize,
-    get_guid: unsafe extern "system" fn(*mut c_void, *const Guid, *mut Guid) -> HResult,
-    get_string_length: usize,
-    get_string: usize,
-    get_allocated_string: usize,
-    get_blob_size: usize,
-    get_blob: unsafe extern "system" fn(*mut c_void, *const Guid, *mut u8, u32, *mut u32) -> HResult,
-    get_allocated_blob: usize,
-    get_unknown: usize,
-    set_item: usize,
-    delete_item: usize,
-    delete_all_items: usize,
-    set_uint32: unsafe extern "system" fn(*mut c_void, *const Guid, u32) -> HResult,
-    set_uint64: usize,
-    set_double: usize,
-    set_guid: unsafe extern "system" fn(*mut c_void, *const Guid, *const Guid) -> HResult,
-    set_string: usize,
-    set_blob: unsafe extern "system" fn(*mut c_void, *const Guid, *const u8, u32) -> HResult,
-    set_unknown: usize,
-    lock_store: usize,
-    unlock_store: usize,
-    get_count: usize,
-    get_item_by_index: usize,
-    copy_all_items: usize,
+pub(crate) struct AttributesVtbl {
+    pub(crate) base: Unknown,
+    pub(crate) get_item: usize,
+    pub(crate) get_item_type: usize,
+    pub(crate) compare_item: usize,
+    pub(crate) compare: usize,
+    pub(crate) get_uint32: unsafe extern "system" fn(*mut c_void, *const Guid, *mut u32) -> HResult,
+    pub(crate) get_uint64: unsafe extern "system" fn(*mut c_void, *const Guid, *mut u64) -> HResult,
+    pub(crate) get_double: usize,
+    pub(crate) get_guid: unsafe extern "system" fn(*mut c_void, *const Guid, *mut Guid) -> HResult,
+    pub(crate) get_string_length: unsafe extern "system" fn(*mut c_void, *const Guid, *mut u32) -> HResult,
+    pub(crate) get_string: unsafe extern "system" fn(*mut c_void, *const Guid, *mut u16, u32, *mut u32) -> HResult,
+    pub(crate) get_allocated_string: usize,
+    pub(crate) get_blob_size: unsafe extern "system" fn(*mut c_void, *const Guid, *mut u32) -> HResult,
+    pub(crate) get_blob: unsafe extern "system" fn(*mut c_void, *const Guid, *mut u8, u32, *mut u32) -> HResult,
+    pub(crate) get_allocated_blob: usize,
+    pub(crate) get_unknown: usize,
+    pub(crate) set_item: usize,
+    pub(crate) delete_item: usize,
+    pub(crate) delete_all_items: usize,
+    pub(crate) set_uint32: unsafe extern "system" fn(*mut c_void, *const Guid, u32) -> HResult,
+    pub(crate) set_uint64: unsafe extern "system" fn(*mut c_void, *const Guid, u64) -> HResult,
+    pub(crate) set_double: usize,
+    pub(crate) set_guid: unsafe extern "system" fn(*mut c_void, *const Guid, *const Guid) -> HResult,
+    pub(crate) set_string: usize,
+    pub(crate) set_blob: unsafe extern "system" fn(*mut c_void, *const Guid, *const u8, u32) -> HResult,
+    pub(crate) set_unknown: usize,
+    pub(crate) lock_store: usize,
+    pub(crate) unlock_store: usize,
+    pub(crate) get_count: usize,
+    pub(crate) get_item_by_index: usize,
+    pub(crate) copy_all_items: usize,
 }
 
 #[repr(C)]
-struct SampleVtbl {
-    attributes: AttributesVtbl,
-    get_sample_flags: usize,
-    set_sample_flags: usize,
-    get_sample_time: unsafe extern "system" fn(*mut c_void, *mut i64) -> HResult,
-    set_sample_time: unsafe extern "system" fn(*mut c_void, i64) -> HResult,
-    get_sample_duration: usize,
-    set_sample_duration: usize,
-    get_buffer_count: usize,
-    get_buffer_by_index: usize,
-    convert_to_contiguous_buffer: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HResult,
-    add_buffer: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HResult,
+pub(crate) struct SampleVtbl {
+    pub(crate) attributes: AttributesVtbl,
+    pub(crate) get_sample_flags: usize,
+    pub(crate) set_sample_flags: usize,
+    pub(crate) get_sample_time: unsafe extern "system" fn(*mut c_void, *mut i64) -> HResult,
+    pub(crate) set_sample_time: unsafe extern "system" fn(*mut c_void, i64) -> HResult,
+    pub(crate) get_sample_duration: usize,
+    pub(crate) set_sample_duration: unsafe extern "system" fn(*mut c_void, i64) -> HResult,
+    pub(crate) get_buffer_count: usize,
+    pub(crate) get_buffer_by_index: usize,
+    pub(crate) convert_to_contiguous_buffer: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HResult,
+    pub(crate) add_buffer: unsafe extern "system" fn(*mut c_void, *mut c_void) -> HResult,
 }
 
 #[repr(C)]
-struct BufferVtbl {
-    base: Unknown,
-    lock: unsafe extern "system" fn(*mut c_void, *mut *mut u8, *mut u32, *mut u32) -> HResult,
-    unlock: unsafe extern "system" fn(*mut c_void) -> HResult,
-    get_current_length: unsafe extern "system" fn(*mut c_void, *mut u32) -> HResult,
-    set_current_length: unsafe extern "system" fn(*mut c_void, u32) -> HResult,
-    get_max_length: usize,
+pub(crate) struct BufferVtbl {
+    pub(crate) base: Unknown,
+    pub(crate) lock: unsafe extern "system" fn(*mut c_void, *mut *mut u8, *mut u32, *mut u32) -> HResult,
+    pub(crate) unlock: unsafe extern "system" fn(*mut c_void) -> HResult,
+    pub(crate) get_current_length: unsafe extern "system" fn(*mut c_void, *mut u32) -> HResult,
+    pub(crate) set_current_length: unsafe extern "system" fn(*mut c_void, u32) -> HResult,
+    pub(crate) get_max_length: usize,
 }
 
 #[repr(C)]
-struct OutputStreamInfo {
-    flags: u32,
-    size: u32,
-    alignment: u32,
+pub(crate) struct OutputStreamInfo {
+    pub(crate) flags: u32,
+    pub(crate) size: u32,
+    pub(crate) alignment: u32,
 }
 
 #[repr(C)]
-struct OutputDataBuffer {
-    stream_id: u32,
-    sample: *mut c_void,
-    status: u32,
-    events: *mut c_void,
+pub(crate) struct OutputDataBuffer {
+    pub(crate) stream_id: u32,
+    pub(crate) sample: *mut c_void,
+    pub(crate) status: u32,
+    pub(crate) events: *mut c_void,
 }
 
 #[repr(C)]
-struct TransformVtbl {
-    base: Unknown,
-    get_stream_limits: usize,
-    get_stream_count: usize,
-    get_stream_ids: usize,
-    get_input_stream_info: usize,
-    get_output_stream_info: unsafe extern "system" fn(*mut c_void, u32, *mut OutputStreamInfo) -> HResult,
-    get_attributes: usize,
-    get_input_stream_attributes: usize,
-    get_output_stream_attributes: usize,
-    delete_input_stream: usize,
-    add_input_streams: usize,
-    get_input_available_type: usize,
-    get_output_available_type: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> HResult,
-    set_input_type: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> HResult,
-    set_output_type: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> HResult,
-    get_input_current_type: usize,
-    get_output_current_type: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HResult,
-    get_input_status: usize,
-    get_output_status: usize,
-    set_output_bounds: usize,
-    process_event: usize,
-    process_message: unsafe extern "system" fn(*mut c_void, u32, usize) -> HResult,
-    process_input: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> HResult,
-    process_output: unsafe extern "system" fn(*mut c_void, u32, u32, *mut OutputDataBuffer, *mut u32) -> HResult,
+pub(crate) struct TransformVtbl {
+    pub(crate) base: Unknown,
+    pub(crate) get_stream_limits: usize,
+    pub(crate) get_stream_count: usize,
+    pub(crate) get_stream_ids: unsafe extern "system" fn(*mut c_void, u32, *mut u32, u32, *mut u32) -> HResult,
+    pub(crate) get_input_stream_info: usize,
+    pub(crate) get_output_stream_info: unsafe extern "system" fn(*mut c_void, u32, *mut OutputStreamInfo) -> HResult,
+    pub(crate) get_attributes: unsafe extern "system" fn(*mut c_void, *mut *mut c_void) -> HResult,
+    pub(crate) get_input_stream_attributes: usize,
+    pub(crate) get_output_stream_attributes: usize,
+    pub(crate) delete_input_stream: usize,
+    pub(crate) add_input_streams: usize,
+    pub(crate) get_input_available_type: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> HResult,
+    pub(crate) get_output_available_type: unsafe extern "system" fn(*mut c_void, u32, u32, *mut *mut c_void) -> HResult,
+    pub(crate) set_input_type: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> HResult,
+    pub(crate) set_output_type: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> HResult,
+    pub(crate) get_input_current_type: usize,
+    pub(crate) get_output_current_type: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HResult,
+    pub(crate) get_input_status: usize,
+    pub(crate) get_output_status: usize,
+    pub(crate) set_output_bounds: usize,
+    pub(crate) process_event: usize,
+    pub(crate) process_message: unsafe extern "system" fn(*mut c_void, u32, usize) -> HResult,
+    pub(crate) process_input: unsafe extern "system" fn(*mut c_void, u32, *mut c_void, u32) -> HResult,
+    pub(crate) process_output: unsafe extern "system" fn(*mut c_void, u32, u32, *mut OutputDataBuffer, *mut u32) -> HResult,
+}
+
+/// IMFActivate (mfobjects.h), which starts with IMFAttributes: what MFTEnumEx gives for each MFT it finds.
+#[repr(C)]
+pub(crate) struct ActivateVtbl {
+    pub(crate) attributes: AttributesVtbl,
+    pub(crate) activate_object: unsafe extern "system" fn(*mut c_void, *const Guid, *mut *mut c_void) -> HResult,
+    pub(crate) shutdown_object: unsafe extern "system" fn(*mut c_void) -> HResult,
+    pub(crate) detach_object: usize,
+}
+
+/// IMFMediaEvent (mfobjects.h), which starts with IMFAttributes.
+#[repr(C)]
+pub(crate) struct MediaEventVtbl {
+    pub(crate) attributes: AttributesVtbl,
+    pub(crate) get_type: unsafe extern "system" fn(*mut c_void, *mut u32) -> HResult,
+    pub(crate) get_extended_type: usize,
+    pub(crate) get_status: unsafe extern "system" fn(*mut c_void, *mut HResult) -> HResult,
+    pub(crate) get_value: usize,
+}
+
+/// IMFMediaEventGenerator (mfobjects.h): how an asynchronous MFT says what it wants. (BeginGetEvent and EndGetEvent
+/// are `[local]`, so they hold their places in the vtable; their `call_as` twins don't.)
+#[repr(C)]
+pub(crate) struct EventGeneratorVtbl {
+    pub(crate) base: Unknown,
+    pub(crate) get_event: unsafe extern "system" fn(*mut c_void, u32, *mut *mut c_void) -> HResult,
+    pub(crate) begin_get_event: usize,
+    pub(crate) end_get_event: usize,
+    pub(crate) queue_event: usize,
+}
+
+/// ICodecAPI (strmif.h, icodecapi.h): an encoder's settings, each a GUID and a VARIANT.
+#[repr(C)]
+pub(crate) struct CodecApiVtbl {
+    pub(crate) base: Unknown,
+    pub(crate) is_supported: usize,
+    pub(crate) is_modifiable: usize,
+    pub(crate) get_parameter_range: usize,
+    pub(crate) get_parameter_values: usize,
+    pub(crate) get_default_value: usize,
+    pub(crate) get_value: usize,
+    pub(crate) set_value: unsafe extern "system" fn(*mut c_void, *const Guid, *mut c_void) -> HResult,
+    pub(crate) register_for_event: usize,
+    pub(crate) unregister_for_event: usize,
+    pub(crate) set_all_defaults: usize,
+    pub(crate) set_value_with_notify: usize,
+    pub(crate) set_all_defaults_with_notify: usize,
+    pub(crate) get_all_settings: usize,
+    pub(crate) set_all_settings: usize,
+    pub(crate) set_all_settings_with_notify: usize,
 }
 
 /// A COM object, released when dropped.
-struct Com(*mut c_void);
+pub(crate) struct Com(pub(crate) *mut c_void);
 
 impl Com {
     /// Its vtable.
     ///
     /// SAFETY: the object's vtable is `T` (or starts with it).
-    unsafe fn vtbl<T>(&self) -> &T {
+    pub(crate) unsafe fn vtbl<T>(&self) -> &T {
         unsafe { &**(self.0 as *const *const T) }
     }
 
-    fn null() -> Com {
+    pub(crate) fn null() -> Com {
         Com(std::ptr::null_mut())
     }
 }
@@ -248,22 +299,22 @@ impl Drop for Com {
     }
 }
 
-fn failed(what: &str, hr: HResult) -> CodecError {
+pub(crate) fn failed(what: &str, hr: HResult) -> CodecError {
     CodecError::Decode(format!("{what} failed (HRESULT {:#010x}).", hr as u32))
 }
 
-fn check(what: &str, hr: HResult) -> Result<(), CodecError> {
+pub(crate) fn check(what: &str, hr: HResult) -> Result<(), CodecError> {
     if hr < 0 { Err(failed(what, hr)) } else { Ok(()) }
 }
 
 /// COM (the multithreaded apartment) and Media Foundation, started for as long as a decoder lives.
-struct Started {
-    api: &'static Api,
-    com: bool,
+pub(crate) struct Started {
+    pub(crate) api: &'static Api,
+    pub(crate) com: bool,
 }
 
 impl Started {
-    fn new(api: &'static Api) -> Result<Started, CodecError> {
+    pub(crate) fn new(api: &'static Api) -> Result<Started, CodecError> {
         // SAFETY: COM and Media Foundation are started, and each stopped once for each start that succeeded: here
         // when Media Foundation won't start (which mustn't be shut down then, its starts being counted for the whole
         // process), else in drop.
@@ -298,7 +349,7 @@ impl Drop for Started {
 }
 
 /// A media type made to be set.
-fn media_type(api: &Api, fill: impl FnOnce(&Com) -> Result<(), CodecError>) -> Result<Com, CodecError> {
+pub(crate) fn media_type(api: &Api, fill: impl FnOnce(&Com) -> Result<(), CodecError>) -> Result<Com, CodecError> {
     let mut t = Com::null();
     // SAFETY: MFCreateMediaType gives a new media type, released with `t`.
     check("Making a media type", unsafe { (api.mf_create_media_type)(&mut t.0) })?;
@@ -306,17 +357,17 @@ fn media_type(api: &Api, fill: impl FnOnce(&Com) -> Result<(), CodecError>) -> R
     Ok(t)
 }
 
-fn set_guid(t: &Com, key: &Guid, value: &Guid) -> Result<(), CodecError> {
+pub(crate) fn set_guid(t: &Com, key: &Guid, value: &Guid) -> Result<(), CodecError> {
     // SAFETY: `t` is an IMFMediaType, which starts with IMFAttributes.
     check("Setting a media type", unsafe { (t.vtbl::<AttributesVtbl>().set_guid)(t.0, key, value) })
 }
 
-fn set_u32(t: &Com, key: &Guid, value: u32) -> Result<(), CodecError> {
+pub(crate) fn set_u32(t: &Com, key: &Guid, value: u32) -> Result<(), CodecError> {
     // SAFETY: as above.
     check("Setting a media type", unsafe { (t.vtbl::<AttributesVtbl>().set_uint32)(t.0, key, value) })
 }
 
-fn get_u32(t: &Com, key: &Guid) -> Option<u32> {
+pub(crate) fn get_u32(t: &Com, key: &Guid) -> Option<u32> {
     let mut v = 0;
     // SAFETY: as above.
     (unsafe { (t.vtbl::<AttributesVtbl>().get_uint32)(t.0, key, &mut v) } >= 0).then_some(v)
@@ -328,7 +379,7 @@ fn get_u64(t: &Com, key: &Guid) -> Option<u64> {
     (unsafe { (t.vtbl::<AttributesVtbl>().get_uint64)(t.0, key, &mut v) } >= 0).then_some(v)
 }
 
-fn get_guid(t: &Com, key: &Guid) -> Option<Guid> {
+pub(crate) fn get_guid(t: &Com, key: &Guid) -> Option<Guid> {
     let mut v = Guid(0, 0, 0, [0; 8]);
     // SAFETY: as above.
     (unsafe { (t.vtbl::<AttributesVtbl>().get_guid)(t.0, key, &mut v) } >= 0).then_some(v)
@@ -472,7 +523,7 @@ fn sample_of(api: &Api, data: &[u8], time: i64) -> Result<Com, CodecError> {
 }
 
 /// A sample with one empty buffer of `size` bytes.
-fn empty_sample(api: &Api, size: u32) -> Result<Com, CodecError> {
+pub(crate) fn empty_sample(api: &Api, size: u32) -> Result<Com, CodecError> {
     let (mut sample, mut buffer) = (Com::null(), Com::null());
     // SAFETY: each is made new, released with its Com; the sample keeps its own reference to the buffer.
     unsafe {
@@ -717,6 +768,7 @@ mod tests {
     const S_FALSE: HResult = 1;
     const E_FAIL: HResult = 0x8000_4005_u32 as i32;
     const E_NOTIMPL: HResult = 0x8000_4001_u32 as i32;
+    const E_NOINTERFACE: HResult = 0x8000_4002_u32 as i32;
     const E_INVALIDARG: HResult = 0x8007_0057_u32 as i32;
     const E_OUTOFMEMORY: HResult = 0x8007_000E_u32 as i32;
     const E_NOT_SUFFICIENT_BUFFER: HResult = 0x8007_007A_u32 as i32;
@@ -987,10 +1039,63 @@ mod tests {
         S_OK
     }
 
+    unsafe extern "system" fn get_blob_size<V, T: Attrs>(this: *mut c_void, key: *const Guid, out: *mut u32) -> HResult {
+        // SAFETY: as above, `out` where the blob's size goes.
+        unsafe {
+            match held::<V, T>(this).attrs().get(&*key) {
+                Some(Value::Blob(blob)) => {
+                    *out = blob.len() as u32;
+                    S_OK
+                }
+                Some(_) => MF_E_INVALIDTYPE,
+                None => MF_E_ATTRIBUTENOTFOUND,
+            }
+        }
+    }
+
+    unsafe extern "system" fn set_uint64<V, T: Attrs>(this: *mut c_void, key: *const Guid, value: u64) -> HResult {
+        // SAFETY: as above.
+        unsafe { held::<V, T>(this).attrs().set(*key, Value::U64(value)) };
+        S_OK
+    }
+
+    // What the decoders never call, answered as Windows' objects answer what they don't have
+
+    unsafe extern "system" fn no_interface(_this: *mut c_void, _iid: *const Guid, out: *mut *mut c_void) -> HResult {
+        // SAFETY: `out` is where the interface would go.
+        unsafe { *out = std::ptr::null_mut() };
+        E_NOINTERFACE
+    }
+
+    unsafe extern "system" fn no_string_length(_this: *mut c_void, _key: *const Guid, _out: *mut u32) -> HResult {
+        MF_E_ATTRIBUTENOTFOUND
+    }
+
+    unsafe extern "system" fn no_string(_this: *mut c_void, _key: *const Guid, _out: *mut u16, _size: u32, _got: *mut u32) -> HResult {
+        MF_E_ATTRIBUTENOTFOUND
+    }
+
+    unsafe extern "system" fn no_attributes(_this: *mut c_void, out: *mut *mut c_void) -> HResult {
+        // SAFETY: `out` is where the attributes would go.
+        unsafe { *out = std::ptr::null_mut() };
+        E_NOTIMPL
+    }
+
+    unsafe extern "system" fn no_input_types(_this: *mut c_void, _stream: u32, _index: u32, out: *mut *mut c_void) -> HResult {
+        // SAFETY: `out` is where the type would go.
+        unsafe { *out = std::ptr::null_mut() };
+        E_NOTIMPL
+    }
+
+    /// A decoder's streams are numbered from 0, which E_NOTIMPL says.
+    unsafe extern "system" fn get_stream_ids(_this: *mut c_void, _inputs: u32, _input: *mut u32, _outputs: u32, _output: *mut u32) -> HResult {
+        E_NOTIMPL
+    }
+
     /// IMFAttributes for objects of `T` (with vtable `V`), the parts this module calls.
     const fn attributes<V, T: Attrs>() -> AttributesVtbl {
         AttributesVtbl {
-            base: Unknown { query_interface: 0, add_ref: 0, release: release::<V, T> },
+            base: Unknown { query_interface: no_interface, add_ref: 0, release: release::<V, T> },
             get_item: 0,
             get_item_type: 0,
             compare_item: 0,
@@ -999,10 +1104,10 @@ mod tests {
             get_uint64: get_uint64::<V, T>,
             get_double: 0,
             get_guid: get_guid::<V, T>,
-            get_string_length: 0,
-            get_string: 0,
+            get_string_length: no_string_length,
+            get_string: no_string,
             get_allocated_string: 0,
-            get_blob_size: 0,
+            get_blob_size: get_blob_size::<V, T>,
             get_blob: get_blob::<V, T>,
             get_allocated_blob: 0,
             get_unknown: 0,
@@ -1010,7 +1115,7 @@ mod tests {
             delete_item: 0,
             delete_all_items: 0,
             set_uint32: set_uint32::<V, T>,
-            set_uint64: 0,
+            set_uint64: set_uint64::<V, T>,
             set_double: 0,
             set_guid: set_guid::<V, T>,
             set_string: 0,
@@ -1095,7 +1200,7 @@ mod tests {
     }
 
     static BUFFER_VTBL: BufferVtbl = BufferVtbl {
-        base: Unknown { query_interface: 0, add_ref: 0, release: release::<BufferVtbl, Memory> },
+        base: Unknown { query_interface: no_interface, add_ref: 0, release: release::<BufferVtbl, Memory> },
         lock,
         unlock,
         get_current_length: current_length,
@@ -1183,6 +1288,10 @@ mod tests {
         S_OK
     }
 
+    unsafe extern "system" fn set_sample_duration(_this: *mut c_void, _duration: i64) -> HResult {
+        S_OK
+    }
+
     unsafe extern "system" fn add_buffer(this: *mut c_void, buffer: *mut c_void) -> HResult {
         if buffer.is_null() {
             return E_INVALIDARG;
@@ -1202,7 +1311,7 @@ mod tests {
         get_sample_time: sample_time,
         set_sample_time,
         get_sample_duration: 0,
-        set_sample_duration: 0,
+        set_sample_duration,
         get_buffer_count: 0,
         get_buffer_by_index: 0,
         convert_to_contiguous_buffer: contiguous,
@@ -1575,18 +1684,18 @@ mod tests {
     }
 
     static TRANSFORM_VTBL: TransformVtbl = TransformVtbl {
-        base: Unknown { query_interface: 0, add_ref: 0, release: release::<TransformVtbl, Decoder> },
+        base: Unknown { query_interface: no_interface, add_ref: 0, release: release::<TransformVtbl, Decoder> },
         get_stream_limits: 0,
         get_stream_count: 0,
-        get_stream_ids: 0,
+        get_stream_ids,
         get_input_stream_info: 0,
         get_output_stream_info: output_stream_info,
-        get_attributes: 0,
+        get_attributes: no_attributes,
         get_input_stream_attributes: 0,
         get_output_stream_attributes: 0,
         delete_input_stream: 0,
         add_input_streams: 0,
-        get_input_available_type: 0,
+        get_input_available_type: no_input_types,
         get_output_available_type: output_available_type,
         set_input_type,
         set_output_type,

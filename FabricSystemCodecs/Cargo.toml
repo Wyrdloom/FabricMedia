@@ -1,9 +1,9 @@
 [package]
 name = "fabric_system_codecs"
-version = "0.1.3"
+version = "0.1.4"
 license.workspace = true
 edition = "2024"
-description = "Fabric Media's H.264, HEVC and AAC through the computer's own decoders: FFmpeg's libavcodec loaded at run time on Linux, Media Foundation on Windows, VideoToolbox and AudioToolbox on macOS."
+description = "Fabric Media's H.264, HEVC and AAC through the computer's own decoders and encoders: FFmpeg's libavcodec loaded at run time on Linux, Media Foundation on Windows, VideoToolbox and AudioToolbox on macOS."
 repository = "https://github.com/Wyrdloom/FabricMedia"
 keywords = ["h264", "hevc", "aac", "video", "decoder"]
 categories = ["multimedia::video", "multimedia::audio"]

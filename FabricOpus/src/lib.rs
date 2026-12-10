@@ -2,13 +2,16 @@
 //! implementation, with the fixes RFC 8251 makes to it. Every Opus packet decodes: SILK (speech, coded at 8, 12 or
 //! 16 kHz in fixed point, then resampled), CELT (music, a floating-point MDCT codec) and hybrid (both at once), with
 //! the redundant frames and cross-fades that smooth a switch between them, and every way a packet packs its frames.
-//! Output is always 48 kHz, `f32`, interleaved.
+//! Output is `f32`, interleaved, at 48 kHz, or at 8, 12, 16 or 24 kHz from a decoder made with
+//! [`Decoder::with_rate`] (as libopus decodes to them: SILK resampled to the rate, CELT's bands above it left out).
 //!
 //! [`Decoder`] decodes one stream of one or two channels; [`MultistreamDecoder`] decodes the several streams of a
 //! surround file, built from its [`OpusHead`]; [`decode_packets`] decodes a whole stream from its packets (out of
 //! Ogg with `fabric_ogg`, or Matroska), applying the header's pre-skip and output gain and trimming the end as an Ogg
 //! Opus player does. Lost packets are concealed with [`Decoder::conceal`], as the reference conceals them (concealment
-//! isn't part of the standard, and libopus's has changed since, so concealed audio differs from libopus's).
+//! isn't part of the standard, and libopus's has changed since, so concealed audio differs from libopus's), or decoded
+//! from the forward error correction (LBRR) data in the packet after them with [`Decoder::decode_fec`], where the
+//! encoder put it there (SILK and hybrid packets); [`decode_packets`] does that for a packet that can't be decoded.
 //!
 //! One step differs from the reference on purpose: the inverse MDCT's rotations use exact angles, as libopus has since
 //! 1.1, rather than the reference's small-angle approximation, which keeps CELT within float rounding of libopus.
@@ -25,7 +28,7 @@ mod packet;
 mod range;
 mod silk;
 
-pub use decoder::Decoder;
+pub use decoder::{Decoder, RATES};
 pub use head::OpusHead;
 pub use multistream::MultistreamDecoder;
 pub use packet::{Bandwidth, Mode, Toc};
@@ -41,6 +44,8 @@ pub enum OpusError {
     BadHeader(&'static str),
     /// A decoder was asked for a number of channels it doesn't have (one stream is one or two).
     BadChannels,
+    /// A decoder was asked for a rate Opus doesn't decode to (8, 12, 16, 24 or 48 kHz).
+    BadRate,
     /// A packet is damaged, or isn't Opus.
     InvalidPacket,
 }
@@ -51,6 +56,7 @@ impl fmt::Display for OpusError {
             OpusError::NotOpus => write!(f, "This isn't Opus audio."),
             OpusError::BadHeader(why) => write!(f, "The Opus audio's header can't be used: {why}."),
             OpusError::BadChannels => write!(f, "An Opus stream has one or two channels."),
+            OpusError::BadRate => write!(f, "Opus decodes to 8, 12, 16, 24 or 48 kHz."),
             OpusError::InvalidPacket => write!(f, "The Opus audio is damaged and can't be decoded."),
         }
     }
@@ -69,7 +75,8 @@ pub struct Audio {
 /// Decodes a stream from its packets: the `OpusHead` packet, then the audio packets (an `OpusTags` packet among them
 /// is skipped). The header's pre-skip is dropped from the start and its output gain applied; `end_granule` (Ogg's
 /// last granule position, which counts 48 kHz samples from the start, pre-skip included) trims the end. A packet that
-/// can't be decoded is concealed, as a player does, unless nothing at all decodes.
+/// can't be decoded is made up, as a player does, unless nothing at all decodes: from the forward error correction
+/// data in the packet after it, where that has some, otherwise concealed.
 pub fn decode_packets(head_packet: &[u8], packets: &[&[u8]], end_granule: Option<u64>) -> Result<Audio, OpusError> {
     let head = OpusHead::parse(head_packet)?;
     let mut decoder = MultistreamDecoder::new(&head)?;
@@ -77,8 +84,9 @@ pub fn decode_packets(head_packet: &[u8], packets: &[&[u8]], end_granule: Option
     let mut samples = Vec::new();
     let mut decoded_any = false;
     let mut first_error = None;
-    for &p in packets {
-        if p.starts_with(b"OpusTags") || p.starts_with(b"OpusHead") {
+    let is_header = |p: &[u8]| p.starts_with(b"OpusTags") || p.starts_with(b"OpusHead");
+    for (i, &p) in packets.iter().enumerate() {
+        if is_header(p) {
             continue;
         }
         match decoder.decode(p) {
@@ -88,8 +96,15 @@ pub fn decode_packets(head_packet: &[u8], packets: &[&[u8]], end_granule: Option
             }
             Err(e) => {
                 first_error.get_or_insert(e);
-                // Conceal it: as long as the packet says it is, or 20 ms
+                // As long as the packet says it is, or 20 ms
                 let frames = packet_samples(p).unwrap_or(960);
+                // From the next packet's copy of it, when it has one
+                let next = packets[i + 1..].iter().find(|q| !is_header(q));
+                if let Some(pcm) = next.and_then(|q| decoder.decode_fec(q, frames).ok()).filter(|pcm| pcm.len() == frames * channels) {
+                    samples.extend(pcm);
+                    continue;
+                }
+                // Otherwise concealed
                 let mut lost = Vec::new();
                 while lost.len() < frames * channels {
                     let pcm = decoder.decode(&[])?;
@@ -147,7 +162,7 @@ mod tests {
 
     #[test]
     fn errors_read_as_sentences() {
-        for e in [OpusError::NotOpus, OpusError::BadHeader("it ends early"), OpusError::BadChannels, OpusError::InvalidPacket] {
+        for e in [OpusError::NotOpus, OpusError::BadHeader("it ends early"), OpusError::BadChannels, OpusError::BadRate, OpusError::InvalidPacket] {
             let s = e.to_string();
             assert!(s.ends_with('.') && s.starts_with(|c: char| c.is_uppercase()), "{s}");
         }

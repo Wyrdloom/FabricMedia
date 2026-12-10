@@ -1,0 +1,20 @@
+{
+  "requirements": [
+    {
+      "tool": "git",
+      "scripts": [
+        "PowerShell/IncrementVersion.prox",
+        "PowerShell/IncrementVersion.ps1",
+        "PowerShell/Publish.ps1"
+      ]
+    },
+    {
+      "tool": "rust",
+      "min": "1.85",
+      "scripts": [
+        "PowerShell/IncrementVersion.ps1",
+        "PowerShell/Publish.ps1"
+      ]
+    }
+  ]
+}

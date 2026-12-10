@@ -164,3 +164,164 @@ fn damaged_files_decode_without_panicking() {
         }
     }
 }
+
+/// Samples per channel a packet holds, at 48 kHz.
+fn packet_samples(p: &[u8]) -> usize {
+    let toc = fabric_opus::Toc::parse(p[0]);
+    let frames = match p[0] & 3 {
+        0 => 1,
+        1 | 2 => 2,
+        _ => usize::from(p[1] & 0x3F),
+    };
+    toc.frame_size * frames
+}
+
+/// A fixture's header and audio packets (`OpusTags` left out), and `name.<what>.f32`, libopus's decode of them.
+fn fixture(name: &str, what: &str) -> (Vec<u8>, Vec<Vec<u8>>, Vec<f32>) {
+    let dir = format!("{}/tests/fixtures", env!("CARGO_MANIFEST_DIR"));
+    let bytes = std::fs::read(format!("{dir}/{name}.opus")).unwrap();
+    let packets = fabric_ogg::stream(&fabric_ogg::packets(&bytes).unwrap(), b"OpusHead");
+    let reference = std::fs::read(format!("{dir}/{name}.{what}.f32")).unwrap().as_chunks::<4>().0.iter().map(|b| f32::from_le_bytes(*b)).collect();
+    (packets[0].data.clone(), packets[2..].iter().map(|p| p.data.clone()).collect(), reference)
+}
+
+/// The worst difference and the SNR of `decoded` against `reference`, leaving out the samples `skip` says to.
+fn measure(name: &str, decoded: &[f32], reference: &[f32], skip: impl Fn(usize) -> bool) -> (f32, f64) {
+    assert_eq!(decoded.len(), reference.len(), "{name}: {} decoded, {} in the reference", decoded.len(), reference.len());
+    let pairs = decoded.iter().zip(reference).enumerate().filter(|&(i, _)| !skip(i)).map(|(_, p)| p);
+    let worst = pairs.clone().fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    let noise: f64 = pairs.map(|(&a, &b)| (f64::from(a) - f64::from(b)).powi(2)).sum();
+    let signal: f64 = reference.iter().map(|&v| f64::from(v) * f64::from(v)).sum();
+    let peak = reference.iter().fold(0.0f32, |m, s| m.max(s.abs()));
+    assert!(peak > 0.05, "{name}: the reference has sound in it ({peak})");
+    let snr_db = 10.0 * (signal / noise.max(1e-30)).log10();
+    println!("{name}: worst difference {worst:e}, SNR {snr_db:.1} dB");
+    (worst, snr_db)
+}
+
+/// Each file decoded at 8, 12, 16 and 24 kHz matches libopus's decode at that rate (`make_rates_fec.py`): SILK exactly,
+/// through each way of resampling (a copy, twice the rate, up by the FIR, down by 3/4, 2/3 and 1/2), CELT and hybrid
+/// within float rounding, as at 48 kHz.
+#[test]
+fn other_rates_decode_as_libopus_decodes_them() {
+    for (name, rates, max_worst, min_snr) in [
+        ("silk_nb_mono", &[8000, 12000, 16000, 24000][..], 0.0, 300.0),
+        ("silk_mb_mono_10ms", &[8000, 12000, 16000, 24000], 0.0, 300.0),
+        ("silk_stereo_60ms", &[8000, 12000, 16000, 24000], 0.0, 300.0),
+        ("hybrid_stereo", &[8000, 24000], 1e-6, 120.0),
+        ("celt_stereo", &[12000, 24000], 1e-6, 120.0),
+        ("celt_mono_2_5ms", &[8000], 1e-6, 120.0),
+        ("switching_mono", &[16000], 1e-6, 120.0),
+    ] {
+        for &rate in rates {
+            let (head, packets, reference) = fixture(name, &rate.to_string());
+            let head = fabric_opus::OpusHead::parse(&head).unwrap();
+            let mut decoder = fabric_opus::MultistreamDecoder::with_rate(&head, rate).unwrap();
+            let mut decoded = Vec::new();
+            for p in &packets {
+                let pcm = decoder.decode(p).unwrap_or_else(|err| panic!("{name} at {rate}: {err}"));
+                assert_eq!(pcm.len(), packet_samples(p) * rate as usize / 48000 * usize::from(head.channels), "{name} at {rate}");
+                decoded.extend(pcm);
+            }
+            // (As at 48 kHz, the switches' concealed stretches differ from libopus's: see `concealed`)
+            let all: Vec<&[u8]> = std::iter::once(&b"OpusTags"[..]).chain(packets.iter().map(Vec::as_slice)).collect();
+            let gaps: Vec<std::ops::Range<usize>> = concealed(&all[1..]).iter().map(|g| g.start * rate as usize / 48000..g.end * rate as usize / 48000).collect();
+            let channels = usize::from(head.channels);
+            let (worst, snr) = measure(&format!("{name} at {rate}"), &decoded, &reference, |i| gaps.iter().any(|g| g.contains(&(i / channels))));
+            assert!(worst <= max_worst, "{name} at {rate}: off by up to {worst:e}");
+            assert!(snr >= min_snr, "{name} at {rate}: SNR only {snr:.1} dB");
+        }
+    }
+}
+
+#[test]
+fn rates_opus_does_not_decode_to_are_refused() {
+    for rate in [0, 11025, 22050, 32000, 44100, 96000] {
+        assert_eq!(fabric_opus::Decoder::with_rate(2, rate).err(), Some(fabric_opus::OpusError::BadRate), "{rate}");
+    }
+}
+
+/// Decodes a FEC fixture at `rate` as `make_rates_fec.py` had libopus decode it: each packet in its `.lost` list lost,
+/// and decoded from the next packet's forward error correction data before that packet is decoded. Gives the decoded
+/// samples and, for each lost packet, where its samples are (per channel).
+fn decode_with_losses(name: &str, rate: u32) -> (Vec<f32>, Vec<f32>, Vec<std::ops::Range<usize>>, usize) {
+    let (head, packets, reference) = fixture(name, &rate.to_string());
+    let dir = format!("{}/tests/fixtures", env!("CARGO_MANIFEST_DIR"));
+    let lost: Vec<usize> = std::fs::read_to_string(format!("{dir}/{name}.lost")).unwrap().lines().map(|l| l.parse().unwrap()).collect();
+    let channels = usize::from(fabric_opus::OpusHead::parse(&head).unwrap().channels);
+    let mut d = fabric_opus::Decoder::with_rate(channels, rate).unwrap();
+    let mut out = Vec::new();
+    let mut recovered = Vec::new();
+    for (i, p) in packets.iter().enumerate() {
+        if lost.contains(&i) {
+            continue;
+        }
+        if i > 0 && lost.contains(&(i - 1)) {
+            let samples = packet_samples(&packets[i - 1]) * rate as usize / 48000;
+            let at = out.len() / channels;
+            let pcm = d.decode_fec(p, samples).unwrap_or_else(|err| panic!("{name}: {err}"));
+            assert_eq!(pcm.len(), samples * channels, "{name}: as long as the lost packet");
+            out.extend(pcm);
+            recovered.push(at..at + samples);
+        }
+        out.extend(d.decode(p).unwrap_or_else(|err| panic!("{name}: {err}")));
+    }
+    (out, reference, recovered, channels)
+}
+
+/// SILK's copies of lost packets (LBRR), one SILK frame or two to a packet, mono or stereo, decode exactly as
+/// libopus's (`make_rates_fec.py`), and so does everything after them.
+#[test]
+fn silk_fec_decodes_as_libopus_decodes_it() {
+    for (name, rate) in [("fec_silk_mono", 16000), ("fec_silk_stereo_40ms", 12000)] {
+        let (decoded, reference, recovered, _) = decode_with_losses(name, rate);
+        assert!(recovered.len() >= 4, "{name}");
+        let (worst, snr) = measure(name, &decoded, &reference, |_| false);
+        assert!(worst == 0.0 && snr >= 300.0, "{name}: off by up to {worst:e}, SNR {snr:.1} dB");
+    }
+}
+
+/// A hybrid packet's copy has SILK's band only, so CELT's band above it is concealed, which libopus does its own way:
+/// SILK's band comes out as libopus's, CELT's close to it (about 2e-4 at worst in this file), and the stream goes on
+/// to match again. A wrong SILK copy would be off by far more.
+#[test]
+fn hybrid_fec_decodes_close_to_libopus() {
+    let (decoded, reference, recovered, _) = decode_with_losses("fec_hybrid_mono", 24000);
+    assert!(recovered.len() >= 5);
+    let (worst, snr) = measure("fec_hybrid_mono", &decoded, &reference, |_| false);
+    assert!(worst <= 1e-3 && snr >= 60.0, "off by up to {worst:e}, SNR {snr:.1} dB");
+    // After the last copy (and the concealment's fading out), within float rounding
+    let last = recovered.last().unwrap().end + 2400;
+    let (worst, _) = measure("fec_hybrid_mono after its last loss", &decoded[last..], &reference[last..], |_| false);
+    assert!(worst <= 1e-6, "off by up to {worst:e} after the last loss");
+}
+
+/// A packet that can't be decoded in a stream is made up from the next packet's copy of it, which is far closer to
+/// what was lost than concealing it is.
+#[test]
+fn a_damaged_packet_is_made_up_from_the_next_packets_copy() {
+    let dir = format!("{}/tests/fixtures", env!("CARGO_MANIFEST_DIR"));
+    let bytes = std::fs::read(format!("{dir}/fec_silk_mono.opus")).unwrap();
+    let packets = fabric_ogg::stream(&fabric_ogg::packets(&bytes).unwrap(), b"OpusHead");
+    let data: Vec<&[u8]> = packets[1..].iter().map(|p| p.data.as_slice()).collect();
+    let whole = fabric_opus::decode_packets(&packets[0].data, &data, None).unwrap();
+    // The fourth audio packet (one `make_rates_fec.py` found a copy of in the next) made undecodable: a code 3
+    // packet of no frames
+    let lost = 4;
+    let mut damaged = data.clone();
+    let bad = [data[lost][0] | 3, 0];
+    damaged[lost] = &bad;
+    let made_up = fabric_opus::decode_packets(&packets[0].data, &damaged, None).unwrap();
+    // The same, with nothing after it to copy from: concealed
+    let concealed = fabric_opus::decode_packets(&packets[0].data, &damaged[..=lost], None).unwrap();
+    assert_eq!(made_up.samples.len(), whole.samples.len());
+    let head = fabric_opus::OpusHead::parse(&packets[0].data).unwrap();
+    let at = (3 * 960 - usize::from(head.pre_skip))..(4 * 960 - usize::from(head.pre_skip));
+    let error = |a: &[f32]| -> f64 { at.clone().map(|i| (f64::from(a[i]) - f64::from(whole.samples[i])).powi(2)).sum() };
+    let (from_copy, from_concealing) = (error(&made_up.samples), error(&concealed.samples));
+    assert!(from_copy * 10.0 < from_concealing, "copy {from_copy:e}, concealed {from_concealing:e}");
+    // and the packets after it decode as they would have
+    let after = 6 * 960;
+    let rest = made_up.samples[after..].iter().zip(&whole.samples[after..]).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
+    assert!(rest < 0.05, "{rest}");
+}

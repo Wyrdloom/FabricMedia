@@ -244,7 +244,7 @@ impl CeltDecoder {
             for v in freq[ch * n..ch * n + (eb(start) << lm).min(n)].iter_mut() {
                 *v = 0.0;
             }
-            for v in freq[ch * n + (eb(end) << lm).min(n)..(ch + 1) * n].iter_mut() {
+            for v in freq[ch * n + (eb(end) << lm).min(n / self.downsample)..(ch + 1) * n].iter_mut() {
                 *v = 0.0;
             }
         }

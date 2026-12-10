@@ -150,4 +150,7 @@ rom = 'silk/resampler_rom.c'
 emit('RESAMPLER_UP2_HQ_0', 'i16', values(rom, 'silk_resampler_up2_hq_0'))
 emit('RESAMPLER_UP2_HQ_1', 'i16', values(rom, 'silk_resampler_up2_hq_1'))
 emit2('RESAMPLER_FRAC_FIR_12', 'i16', values(rom, 'silk_resampler_frac_FIR_12'), 4)
+emit('RESAMPLER_3_4_COEFS', 'i16', values(rom, 'silk_Resampler_3_4_COEFS'))
+emit('RESAMPLER_2_3_COEFS', 'i16', values(rom, 'silk_Resampler_2_3_COEFS'))
+emit('RESAMPLER_1_2_COEFS', 'i16', values(rom, 'silk_Resampler_1_2_COEFS'))
 write('src/silk/tables.rs')

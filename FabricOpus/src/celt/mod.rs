@@ -1,6 +1,7 @@
 //! The CELT layer (`celt.c`'s decoder, RFC 6716 section 4.3), in floating point: a frame's header flags and
 //! post-filter, band energies, bit allocation, band shapes, then the inverse MDCT, the pitch post-filter (comb
-//! filter) and de-emphasis. Always the 48 kHz mode with 2.5 ms short blocks (120 samples) and 120-sample overlap.
+//! filter) and de-emphasis. Always the 48 kHz mode with 2.5 ms short blocks (120 samples) and 120-sample overlap; a
+//! decoder at a lower rate leaves out the bands above that rate's limit and takes every 2nd, 3rd, 4th or 6th sample.
 
 mod bands;
 mod cwrs;
@@ -51,6 +52,8 @@ pub enum CeltError {
 #[derive(Clone, Debug)]
 pub struct CeltDecoder {
     channels: usize,
+    /// 48 kHz over the rate decoded to (1, 2, 3, 4 or 6).
+    downsample: usize,
     /// The channels coded in the current frame (a stereo decoder can be given mono frames).
     pub stream_channels: usize,
     /// The first and one past the last band coded (17 onwards in hybrid; fewer at narrower bandwidths).
@@ -81,9 +84,16 @@ fn eb(i: usize) -> usize {
 }
 
 impl CeltDecoder {
+    #[cfg(test)]
     pub fn new(channels: usize) -> CeltDecoder {
+        CeltDecoder::with_downsample(channels, 1)
+    }
+
+    /// A decoder giving every `downsample`th sample of the 48 kHz signal (1, 2, 3, 4 or 6: 48, 24, 16, 12 or 8 kHz).
+    pub fn with_downsample(channels: usize, downsample: usize) -> CeltDecoder {
         let mut d = CeltDecoder {
             channels: channels.clamp(1, 2),
+            downsample: downsample.clamp(1, 6),
             stream_channels: channels.clamp(1, 2),
             start: 0,
             end: NB_EBANDS,
@@ -130,17 +140,17 @@ impl CeltDecoder {
         self.background_log_e = [0.0; 2 * NB_EBANDS];
     }
 
-    /// Decodes `data` (a frame, or `None` to conceal a lost one) as `frame_size` samples per channel at 48 kHz into
-    /// `pcm` (interleaved, `channels` per sample). `dec`, when given, is a range decoder already part way through the
-    /// frame (hybrid frames start with SILK's data).
+    /// Decodes `data` (a frame, or `None` to conceal a lost one) as `frame_size` samples per channel at the decoder's
+    /// rate into `pcm` (interleaved, `channels` per sample). `dec`, when given, is a range decoder already part way
+    /// through the frame (hybrid frames start with SILK's data).
     pub fn decode<'a>(&mut self, data: Option<&'a [u8]>, pcm: &mut [f32], frame_size: usize, dec: Option<&mut RangeDecoder<'a>>)
         -> Result<usize, CeltError> {
         let cc = self.channels;
         let c = self.stream_channels.min(2);
-        let Some(lm) = (0..=MAX_LM).find(|&lm| SHORT_MDCT << lm == frame_size) else { return Err(CeltError::BadArgument) };
+        let Some(lm) = (0..=MAX_LM).find(|&lm| SHORT_MDCT << lm == frame_size * self.downsample) else { return Err(CeltError::BadArgument) };
         let m = 1usize << lm;
         let n = m * SHORT_MDCT;
-        if pcm.len() < n * cc {
+        if pcm.len() < frame_size * cc {
             return Err(CeltError::BadArgument);
         }
         let len = data.map_or(0, <[u8]>::len);
@@ -290,7 +300,7 @@ impl CeltDecoder {
             for v in freq[ch * n..ch * n + (m * eb(start)).min(n)].iter_mut() {
                 *v = 0.0;
             }
-            let bound = (m * eb(eff_end)).min(n);
+            let bound = (m * eb(eff_end)).min(n / self.downsample);
             for v in freq[ch * n + bound..(ch + 1) * n].iter_mut() {
                 *v = 0.0;
             }
@@ -378,9 +388,11 @@ impl CeltDecoder {
         }
     }
 
-    /// Takes the last `n` samples of each channel's history out through the de-emphasis filter, scaled to +-1.
+    /// Takes the last `n` samples of each channel's history out through the de-emphasis filter, scaled to +-1: every
+    /// one at 48 kHz, every `downsample`th at a lower rate.
     fn deemphasis(&mut self, pcm: &mut [f32], n: usize) {
         let cc = self.channels;
+        let ds = self.downsample;
         for ch in 0..cc {
             let mem = &self.decode_mem[ch];
             let mut m = self.preemph_mem[ch];
@@ -388,7 +400,9 @@ impl CeltDecoder {
                 let x = mem[DECODE_BUFFER_SIZE - n + j];
                 let tmp = x + m;
                 m = PREEMPH * tmp;
-                if let Some(o) = pcm.get_mut(j * cc + ch) {
+                if j % ds == 0
+                    && let Some(o) = pcm.get_mut(j / ds * cc + ch)
+                {
                     *o = tmp * (1.0 / 32768.0);
                 }
             }

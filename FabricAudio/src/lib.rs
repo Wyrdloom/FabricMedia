@@ -8,7 +8,8 @@
 //!   own rate and format (`AUTOCONVERTPCM`).
 //! - **macOS:** Core Audio's AudioQueue, a few buffers filled as the queue hands them back.
 //!
-//! [`Player`] plays sound from a thread of its own (pause, resume, stop, seek, position, volume).
+//! [`Player`] plays sound from a thread of its own (pause, resume, stop, seek, position, volume); [`Mixer`] plays any
+//! number of sounds at once (a game's sound effects and music), each at its own rate, channels, volume and speed.
 //!
 //! ```no_run
 //! # fn main() -> Result<(), fabric_audio::AudioError> {
@@ -21,7 +22,9 @@
 
 use std::fmt;
 
+mod mixer;
 mod player;
+pub use mixer::{Mixer, Samples, Source, Voice};
 pub use player::{Player, Sink, State};
 
 /// What an output plays: its sample rate and channels.

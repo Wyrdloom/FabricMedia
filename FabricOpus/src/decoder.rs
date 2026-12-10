@@ -1,21 +1,26 @@
 //! One Opus stream (`opus_decoder.c`): each frame of a packet through SILK, CELT or both (hybrid: SILK below 8 kHz,
-//! CELT above), with the redundant CELT frames and cross-fades that smooth a switch between modes.
+//! CELT above), with the redundant CELT frames and cross-fades that smooth a switch between modes, at 8, 12, 16, 24 or
+//! 48 kHz, and a lost packet's frames decoded from the forward error correction (LBRR) data in the packet after it.
 
 use crate::OpusError;
 use crate::celt::CeltDecoder;
 use crate::celt::tables::WINDOW;
 use crate::packet::{self, Bandwidth, Mode};
 use crate::range::RangeDecoder;
-use crate::silk::{DecodeControl, SilkDecoder};
+use crate::silk::{DecodeControl, Lost, SilkDecoder};
 
-const F20: usize = 960;
-const F5: usize = 240;
-const F2_5: usize = 120;
+/// The rates Opus decodes to.
+pub const RATES: [u32; 5] = [8000, 12000, 16000, 24000, 48000];
 
-/// Decodes one Opus stream of one or two channels to 48 kHz.
+/// Decodes one Opus stream of one or two channels, at 48 kHz or one of the other [`RATES`].
 #[derive(Clone, Debug)]
 pub struct Decoder {
     channels: usize,
+    rate: u32,
+    /// 20, 5 and 2.5 ms, in samples at `rate`.
+    f20: usize,
+    f5: usize,
+    f2_5: usize,
     celt: CeltDecoder,
     silk: SilkDecoder,
     stream_channels: usize,
@@ -27,10 +32,11 @@ pub struct Decoder {
     range_final: u32,
 }
 
-/// `out = w * in2 + (1 - w) * in1` over `overlap` samples per channel, w the window squared.
-fn smooth_fade(in1: &[f32], in2: &[f32], out: &mut [f32], overlap: usize, channels: usize) {
+/// `out = w * in2 + (1 - w) * in1` over `overlap` samples per channel, w the window squared (the 48 kHz window, every
+/// `step`th value of it at a lower rate).
+fn smooth_fade(in1: &[f32], in2: &[f32], out: &mut [f32], overlap: usize, channels: usize, step: usize) {
     for c in 0..channels {
-        for (i, &wi) in WINDOW.iter().enumerate().take(overlap) {
+        for (i, &wi) in WINDOW.iter().step_by(step.max(1)).enumerate().take(overlap) {
             let w = wi * wi;
             let k = i * channels + c;
             if let (Some(&a), Some(&b)) = (in1.get(k), in2.get(k))
@@ -43,21 +49,35 @@ fn smooth_fade(in1: &[f32], in2: &[f32], out: &mut [f32], overlap: usize, channe
 }
 
 impl Decoder {
-    /// A decoder for `channels` (1 or 2) output channels. A stereo decoder plays mono packets on both channels, and
-    /// a mono one mixes stereo packets down.
+    /// A decoder for `channels` (1 or 2) output channels at 48 kHz. A stereo decoder plays mono packets on both
+    /// channels, and a mono one mixes stereo packets down.
     pub fn new(channels: usize) -> Result<Decoder, OpusError> {
+        Decoder::with_rate(channels, 48000)
+    }
+
+    /// A decoder for `channels` (1 or 2) output channels at `rate`: 8000, 12000, 16000, 24000 or 48000, as libopus
+    /// decodes to (SILK resampled to it, CELT's bands above it left out and its samples taken at that rate).
+    pub fn with_rate(channels: usize, rate: u32) -> Result<Decoder, OpusError> {
         if !(1..=2).contains(&channels) {
             return Err(OpusError::BadChannels);
         }
+        if !RATES.contains(&rate) {
+            return Err(OpusError::BadRate);
+        }
+        let f5 = rate as usize / 200;
         Ok(Decoder {
             channels,
-            celt: CeltDecoder::new(channels),
+            rate,
+            f20: rate as usize / 50,
+            f5,
+            f2_5: f5 / 2,
+            celt: CeltDecoder::with_downsample(channels, (48000 / rate) as usize),
             silk: SilkDecoder::new(),
             stream_channels: channels,
             bandwidth: Bandwidth::Full,
             mode: Mode::Celt,
             prev_mode: None,
-            frame_size: F2_5,
+            frame_size: f5 / 2,
             prev_redundancy: false,
             range_final: 0,
         })
@@ -68,13 +88,23 @@ impl Decoder {
         self.channels
     }
 
+    /// The rate decoded to.
+    pub fn rate(&self) -> u32 {
+        self.rate
+    }
+
+    /// A packet's frame size (given at 48 kHz) at this decoder's rate.
+    fn at_rate(&self, samples_48k: usize) -> usize {
+        samples_48k * self.rate as usize / 48000
+    }
+
     /// Forgets everything from earlier packets.
     pub fn reset(&mut self) {
         self.celt.reset();
         self.silk.reset();
         self.stream_channels = self.channels;
         self.prev_mode = None;
-        self.frame_size = F2_5;
+        self.frame_size = self.f2_5;
         self.prev_redundancy = false;
         self.range_final = 0;
     }
@@ -85,8 +115,8 @@ impl Decoder {
         self.range_final
     }
 
-    /// Decodes a packet to interleaved samples at 48 kHz (as many per channel as the packet holds). An empty packet
-    /// conceals a lost one, as `conceal` does, with the last packet's length.
+    /// Decodes a packet to interleaved samples at the decoder's rate (as many per channel as the packet holds). An
+    /// empty packet conceals a lost one, as `conceal` does, with the last packet's length.
     pub fn decode(&mut self, packet: &[u8]) -> Result<Vec<f32>, OpusError> {
         if packet.is_empty() {
             return self.conceal(self.frame_size);
@@ -94,14 +124,14 @@ impl Decoder {
         Ok(self.decode_packet(packet, false)?.0)
     }
 
-    /// Makes up `samples` samples per channel (at 48 kHz) for a lost packet, continuing what came before.
+    /// Makes up `samples` samples per channel (at the decoder's rate) for a lost packet, continuing what came before.
     pub fn conceal(&mut self, samples: usize) -> Result<Vec<f32>, OpusError> {
-        let samples = samples.clamp(F2_5, 5760);
+        let samples = samples.clamp(self.f2_5, 6 * self.f20);
         let mut out = Vec::with_capacity(samples * self.channels);
         let mut done = 0;
         while done < samples {
-            let n = (samples - done).clamp(F2_5, F20);
-            let pcm = self.decode_frame(None, n)?;
+            let n = (samples - done).clamp(self.f2_5, self.f20);
+            let pcm = self.decode_frame(None, n, false)?;
             done += pcm.len() / self.channels;
             out.extend(pcm);
         }
@@ -109,25 +139,62 @@ impl Decoder {
         Ok(out)
     }
 
+    /// Decodes `samples` samples per channel (at the decoder's rate: the lost packet's length) in place of a lost
+    /// packet, from the forward error correction (LBRR) data in `packet`, the packet after it, which is then decoded
+    /// as usual with `decode`. That data copies the lost packet's last frame (at a lower quality), in SILK and hybrid
+    /// packets whose encoder was told to expect loss; the rest of the lost packet, and all of it where `packet` has no
+    /// copy (CELT, or no LBRR data), is concealed as `conceal` does. A hybrid packet's copy has SILK's band only, so
+    /// CELT's bands above it are concealed.
+    pub fn decode_fec(&mut self, packet: &[u8], samples: usize) -> Result<Vec<f32>, OpusError> {
+        if packet.is_empty() {
+            return self.conceal(samples);
+        }
+        Ok(self.decode_fec_packet(packet, false, samples)?.0)
+    }
+
+    /// `decode_fec` of one packet (self-delimited in a multistream packet), returning its samples and the bytes the
+    /// packet took (`opus_decode_native` with `decode_fec`).
+    pub(crate) fn decode_fec_packet(&mut self, data: &[u8], self_delimited: bool, samples: usize) -> Result<(Vec<f32>, usize), OpusError> {
+        let p = packet::parse(data, self_delimited)?;
+        let frame_size = self.at_rate(p.toc.frame_size);
+        if samples < frame_size || p.toc.mode == Mode::Celt || self.prev_mode == Some(Mode::Celt) {
+            return Ok((self.conceal(samples)?, p.len));
+        }
+        let mut out = Vec::with_capacity(samples * self.channels);
+        if samples > frame_size {
+            out.extend(self.conceal(samples - frame_size)?);
+        }
+        self.mode = p.toc.mode;
+        self.bandwidth = p.toc.bandwidth;
+        self.frame_size = frame_size;
+        self.stream_channels = if p.toc.stereo { 2 } else { 1 };
+        let first = p.frames.first().ok_or(OpusError::InvalidPacket)?;
+        out.extend(self.decode_frame(Some(&data[first.clone()]), frame_size, true)?);
+        Ok((out, p.len))
+    }
+
     /// Decodes one packet (self-delimited in a multistream packet), returning its samples and the bytes it took.
     pub(crate) fn decode_packet(&mut self, data: &[u8], self_delimited: bool) -> Result<(Vec<f32>, usize), OpusError> {
         let p = packet::parse(data, self_delimited)?;
         self.mode = p.toc.mode;
         self.bandwidth = p.toc.bandwidth;
-        self.frame_size = p.toc.frame_size;
+        self.frame_size = self.at_rate(p.toc.frame_size);
         self.stream_channels = if p.toc.stereo { 2 } else { 1 };
         let mut out = Vec::with_capacity(p.frames.len() * self.frame_size * self.channels);
         for f in &p.frames {
-            let pcm = self.decode_frame(Some(&data[f.clone()]), self.frame_size)?;
+            let pcm = self.decode_frame(Some(&data[f.clone()]), self.frame_size, false)?;
             out.extend(pcm);
         }
         Ok((out, p.len))
     }
 
-    /// One frame (`opus_decode_frame`): `None` (or a frame of one byte or less) conceals.
-    fn decode_frame(&mut self, data: Option<&[u8]>, frame_size: usize) -> Result<Vec<f32>, OpusError> {
+    /// One frame (`opus_decode_frame`): `None` (or a frame of one byte or less) conceals; `fec` decodes the LBRR data
+    /// of `data` in place of the frame before it.
+    fn decode_frame(&mut self, data: Option<&[u8]>, frame_size: usize, fec: bool) -> Result<Vec<f32>, OpusError> {
         let ch = self.channels;
-        if frame_size < F2_5 {
+        let (f20, f5, f2_5) = (self.f20, self.f5, self.f2_5);
+        let step = (48000 / self.rate) as usize;
+        if frame_size < f2_5 {
             return Err(OpusError::InvalidPacket);
         }
         let data = data.filter(|d| d.len() > 1);
@@ -144,13 +211,13 @@ impl Decoder {
             },
         };
         let mut dec = RangeDecoder::new(data.unwrap_or(&[]));
-        if data.is_none() && frame_size > F20 && mode != Mode::Silk {
+        if data.is_none() && frame_size > f20 && mode != Mode::Silk {
             let mut out = Vec::new();
             let mut n = 0;
             while n < frame_size {
-                let pcm = self.decode_frame(None, F20)?;
+                let pcm = self.decode_frame(None, f20, false)?;
                 out.extend(pcm);
-                n += F20;
+                n += f20;
             }
             return Ok(out);
         }
@@ -162,7 +229,7 @@ impl Decoder {
         {
             transition = true;
             if mode == Mode::Celt {
-                pcm_transition = self.decode_frame(None, F5.min(audiosize))?;
+                pcm_transition = self.decode_frame(None, f5.min(audiosize), false)?;
             }
         }
         if audiosize > frame_size {
@@ -188,15 +255,21 @@ impl Decoder {
             let ctl = DecodeControl {
                 channels_api: ch,
                 channels_internal: self.stream_channels,
-                payload_ms: (1000 * audiosize / 48000).max(10),
+                payload_ms: (1000 * audiosize / self.rate as usize).max(10),
                 internal_rate,
+                api_rate: self.rate as i32,
             };
-            let lost = data.is_none();
+            let lost = match (data, fec) {
+                (None, _) => Lost::Packet,
+                (Some(_), true) => Lost::Fec,
+                (Some(_), false) => Lost::No,
+            };
             let mut decoded = 0;
             while decoded < frame_size {
                 match self.silk.decode(&ctl, lost, decoded == 0, &mut dec, &mut pcm_silk) {
                     Ok(n) if n > 0 => decoded += n,
-                    _ if lost => {
+                    // (Concealment, or a copy for a lost packet, failing isn't fatal)
+                    _ if lost != Lost::No => {
                         pcm_silk.resize(pcm_silk.len() + (frame_size - decoded) * ch, 0);
                         decoded = frame_size;
                     }
@@ -209,6 +282,7 @@ impl Decoder {
         let mut celt_to_silk = false;
         let mut redundancy_bytes = 0usize;
         if data.is_some()
+            && !fec
             && mode != Mode::Celt
             && dec.tell() + 17 + 20 * i32::from(mode == Mode::Hybrid) <= 8 * len as i32
         {
@@ -240,36 +314,37 @@ impl Decoder {
             transition = false;
         }
         if transition && mode != Mode::Celt {
-            pcm_transition = self.decode_frame(None, F5.min(audiosize))?;
+            pcm_transition = self.decode_frame(None, f5.min(audiosize), false)?;
         }
         let redundant_frame = data.and_then(|d| d.get(len..len + redundancy_bytes));
-        let mut redundant_audio = vec![0.0f32; F5 * ch];
+        let mut redundant_audio = vec![0.0f32; f5 * ch];
         let mut redundant_rng = 0;
         if redundancy && celt_to_silk {
             self.celt.start = 0;
             // (a damaged redundant frame only spoils the cross-fade; the frame itself still decodes)
-            let _ = self.celt.decode(redundant_frame, &mut redundant_audio, F5, None);
+            let _ = self.celt.decode(redundant_frame, &mut redundant_audio, f5, None);
             redundant_rng = self.celt.rng;
         }
         self.celt.start = start_band;
         let mut pcm = vec![0.0f32; frame_size * ch];
         let mut celt_failed = false;
         if mode != Mode::Silk {
-            let celt_frame_size = F20.min(frame_size);
+            let celt_frame_size = f20.min(frame_size);
             if Some(mode) != self.prev_mode && self.prev_mode.is_some() && !self.prev_redundancy {
                 self.celt.reset();
             }
-            let celt_data = data.map(|d| &d[..len.min(d.len())]);
-            let dec_ref = if data.is_some() { Some(&mut dec) } else { None };
+            // (A copy for a lost packet has SILK's band only: CELT's is concealed)
+            let celt_data = data.filter(|_| !fec).map(|d| &d[..len.min(d.len())]);
+            let dec_ref = if celt_data.is_some() { Some(&mut dec) } else { None };
             if self.celt.decode(celt_data, &mut pcm, celt_frame_size, dec_ref).is_err() {
                 celt_failed = true;
             }
         } else if self.prev_mode == Some(Mode::Hybrid) && !(redundancy && celt_to_silk && self.prev_redundancy) {
             // A hybrid to SILK switch: let the MDCT fade out by decoding a silent frame
             self.celt.start = 0;
-            let mut fade = vec![0.0f32; F2_5 * ch];
-            let _ = self.celt.decode(Some(&[0xFF, 0xFF]), &mut fade, F2_5, None);
-            pcm[..F2_5 * ch].copy_from_slice(&fade);
+            let mut fade = vec![0.0f32; f2_5 * ch];
+            let _ = self.celt.decode(Some(&[0xFF, 0xFF]), &mut fade, f2_5, None);
+            pcm[..f2_5 * ch].copy_from_slice(&fade);
         }
         if mode != Mode::Celt {
             for (o, &s) in pcm.iter_mut().zip(&pcm_silk) {
@@ -279,25 +354,25 @@ impl Decoder {
         if redundancy && !celt_to_silk {
             self.celt.reset();
             self.celt.start = 0;
-            let _ = self.celt.decode(redundant_frame, &mut redundant_audio, F5, None);
+            let _ = self.celt.decode(redundant_frame, &mut redundant_audio, f5, None);
             redundant_rng = self.celt.rng;
-            let at = ch * (frame_size - F2_5);
+            let at = ch * (frame_size - f2_5);
             let tail: Vec<f32> = pcm[at..].to_vec();
-            smooth_fade(&tail, &redundant_audio[ch * F2_5..], &mut pcm[at..], F2_5, ch);
+            smooth_fade(&tail, &redundant_audio[ch * f2_5..], &mut pcm[at..], f2_5, ch, step);
         }
         if redundancy && celt_to_silk {
-            pcm[..F2_5 * ch].copy_from_slice(&redundant_audio[..F2_5 * ch]);
-            let rest: Vec<f32> = pcm[ch * F2_5..].to_vec();
-            smooth_fade(&redundant_audio[ch * F2_5..], &rest, &mut pcm[ch * F2_5..], F2_5, ch);
+            pcm[..f2_5 * ch].copy_from_slice(&redundant_audio[..f2_5 * ch]);
+            let rest: Vec<f32> = pcm[ch * f2_5..].to_vec();
+            smooth_fade(&redundant_audio[ch * f2_5..], &rest, &mut pcm[ch * f2_5..], f2_5, ch, step);
         }
         if transition {
-            if audiosize >= F5 {
-                pcm[..ch * F2_5].copy_from_slice(&pcm_transition[..ch * F2_5]);
-                let rest: Vec<f32> = pcm[ch * F2_5..].to_vec();
-                smooth_fade(&pcm_transition[ch * F2_5..], &rest, &mut pcm[ch * F2_5..], F2_5, ch);
+            if audiosize >= f5 {
+                pcm[..ch * f2_5].copy_from_slice(&pcm_transition[..ch * f2_5]);
+                let rest: Vec<f32> = pcm[ch * f2_5..].to_vec();
+                smooth_fade(&pcm_transition[ch * f2_5..], &rest, &mut pcm[ch * f2_5..], f2_5, ch, step);
             } else {
                 let cur = pcm.clone();
-                smooth_fade(&pcm_transition, &cur, &mut pcm, F2_5, ch);
+                smooth_fade(&pcm_transition, &cur, &mut pcm, f2_5, ch, step);
             }
         }
         self.range_final = if len <= 1 { 0 } else { dec.final_range() ^ redundant_rng };
@@ -319,6 +394,49 @@ mod tests {
         assert!(Decoder::new(0).is_err());
         assert!(Decoder::new(3).is_err());
         assert_eq!(Decoder::new(2).unwrap().channels(), 2);
+    }
+
+    #[test]
+    fn every_rate_gives_its_share_of_a_packet_and_others_are_refused() {
+        for rate in RATES {
+            for channels in 1..=2 {
+                let mut d = Decoder::with_rate(channels, rate).unwrap();
+                assert_eq!(d.rate(), rate);
+                // CELT 20 ms silence, then 2.5 ms, then a lost packet as long as the last
+                assert_eq!(d.decode(&[0xF8, 0xFF, 0xFF]).unwrap().len(), rate as usize / 50 * channels, "{rate}");
+                assert_eq!(d.decode(&[0xE0, 0xFF, 0xFF]).unwrap().len(), rate as usize / 400 * channels, "{rate}");
+                assert_eq!(d.decode(&[]).unwrap().len(), rate as usize / 400 * channels, "{rate}");
+            }
+        }
+        assert_eq!(Decoder::with_rate(1, 44100).err(), Some(OpusError::BadRate));
+    }
+
+    #[test]
+    fn fec_without_a_copy_to_decode_conceals() {
+        let celt: &[u8] = &[0xF8, 0xFF, 0xFF];
+        // A SILK NB 20 ms packet of zeros (its LBRR flag unset)
+        let silk: &[u8] = &[0x08, 0, 0, 0, 0, 0, 0, 0];
+        let mut d = Decoder::new(1).unwrap();
+        d.decode(silk).unwrap();
+        // From a CELT packet (which has no copies), after SILK: concealed
+        let mut same = d.clone();
+        assert_eq!(d.decode_fec(celt, 960).unwrap(), same.conceal(960).unwrap());
+        // Shorter than the packet after it (which can't be a copy of it): concealed
+        let mut same = d.clone();
+        assert_eq!(d.decode_fec(silk, 480).unwrap(), same.conceal(480).unwrap());
+        // Nothing after it: concealed
+        let mut same = d.clone();
+        assert_eq!(d.decode_fec(&[], 960).unwrap(), same.conceal(960).unwrap());
+        // After CELT, whatever comes next: concealed
+        d.decode(celt).unwrap();
+        let mut same = d.clone();
+        assert_eq!(d.decode_fec(silk, 960).unwrap(), same.conceal(960).unwrap());
+        // Longer than the packet after: the rest concealed first, as long as asked for
+        let mut d = Decoder::new(1).unwrap();
+        d.decode(silk).unwrap();
+        assert_eq!(d.decode_fec(silk, 1920).unwrap().len(), 1920);
+        // A damaged packet is refused
+        assert_eq!(d.decode_fec(&[0x0B, 0], 960), Err(OpusError::InvalidPacket));
     }
 
     #[test]

@@ -1,0 +1,275 @@
+# .SYNOPSIS
+# Increments the versions of Fabric Media's crates.
+#
+# .DESCRIPTION
+# Each crate has its own version, in its own Cargo.toml, so a change to one crate publishes only that crate. This
+# increments the version of each crate named (every crate when none is named): the patch, or the minor or major with
+# -minor or -major. The crates are the workspace's members (its root package is fabric_media). The version the crates
+# depend on each other at, in [workspace.dependencies] of the workspace's Cargo.toml, follows for each crate listed
+# there, so a crate published from then on asks for at least the version it was built with.
+#
+# In versions before 1.0 a minor version is a breaking change, and after 1.0 a major one is. A crate that depends on one
+# changed that way can't take the new version without being published again itself, and its own API changes with it
+# where it hands on the changed crate's types (fabric_media re-exports each part, such as fabric_flac), so with -minor
+# or -major the crates that depend on those named (and those that depend on them) get the same increment: a patch would
+# let an app asking for the version it has take a breaking change. A patch increment leaves them alone: the version they
+# ask for already takes any newer patch.
+#
+# Publish.ps1 runs this when a commit changes code, naming the crates whose files changed, with -SkipIncremented.
+#
+# .PARAMETER Crates
+# The crates to increment, such as fabric_flac. Every crate when none is named.
+#
+# .PARAMETER major
+# Increment the major version and reset the minor and patch to 0.
+#
+# .PARAMETER minor
+# Increment the minor version and reset the patch to 0.
+#
+# .PARAMETER SkipIncremented
+# Leave alone each crate (named, or depending on one named) already incremented since the last commit by as much as is
+# asked now (a minor or major for one depending on one named, with -minor or -major): it isn't published until
+# committed, so once is enough. Publish.ps1 uses this, so running it again before a
+# commit goes ahead (one cancelled or failed) increments nothing twice. A crate incremented by less (a patch, when a minor
+# is asked now) is incremented from its version in the last commit, so a breaking change found after a cancelled commit
+# still gets its minor or major. A crate new since the last commit is left at the version it's written with, which it's
+# first published as.
+params(crates = [], --major, --minor, --skipincremented)
+if $crates != null { let crates = ($crates | list) }
+set stop-on-error
+# Exit codes are checked here, after each program: one ending non-zero on purpose (git show of a file new since the
+# last commit) mustn't throw, as it does where whatever runs this turned this on (Task Proxy's commit script does)
+set +e
+let root = dirname $scriptdir
+let workspace = join-path $root "Cargo.toml"
+let rgxversion = '(?m)^(version\s*=\s*")([0-9]+)\.([0-9]+)\.([0-9]+)(")'
+# The crates and their manifests: fabric_media is the workspace's root package, and the others are its members as
+# Cargo resolves them (globs, comments and all), each in its folder. Each manifest is named by its place under $root, so the root package's is
+# the workspace's, written once with both changes.
+let workspacetext = cat $workspace
+global exitcode = 0
+let json = cargo metadata --no-deps --format-version 1 --manifest-path $workspace
+if $exitcode {
+    throw "cargo metadata failed with exit code $exitcode for $workspace; nothing was changed."
+}
+let metadata = ($json | join "\n") | from-json
+let manifests = {}
+let packages = (for package in $metadata.packages {
+    # (A crate never published, publish = false, has no version to increment: the end-to-end tests')
+    if null nei $package.publish && !($package.publish | list).count {
+        continue
+    }
+    let folder = (relative-path $metadata.workspace_root (dirname $package.manifest_path))
+    ({Name: $package.name, Manifest: (if $folder eqi "." {
+        $workspace
+    } else {
+        join-path $root $folder "Cargo.toml"
+    })})
+})
+# The root package first, then the members by name
+for crate in ($packages | sort --by ([{
+    $it.Manifest nei $workspace
+}, "Name"]) | list) {
+    let manifests[$crate.name] = $crate.Manifest
+}
+if !$manifests.count {
+    throw "No crates were found in $workspace; nothing was changed."
+}
+# The crates each depends on, from its [dependencies] and [target.*.dependencies] (not its dev-dependencies, which
+# those using it never get, nor the root manifest's [workspace.dependencies], which only gives every member's version)
+fn Get-Dependencies(text) {
+    let text = (str $text)
+    let names = []
+    let section = ""
+    for line in ($text | split -r "\n") {
+        if $line =~ '(?i)^\s*\[([^\]]+)\]' {
+            let section = $matches[1]
+            continue
+        }
+        if (($section =~ '(?i)(^|\.)dependencies$' && $section !~ "(?i)dev-dependencies") && $section !~ '(?i)^\s*workspace\.') && $line =~ '(?i)^\s*(fabric_\w+)\b' {
+            let names += $matches[1]
+        }
+    }
+    return $names
+}
+let dependents = {}
+for crate in $manifests.keys {
+    for dependency in (Get-Dependencies (cat $manifests[$crate])) {
+        if !$dependents[$dependency] {
+            let dependents[$dependency] = []
+        }
+        let dependents[$dependency] += $crate
+    }
+}
+let named = ((if $crates.count {
+    $crates | each { ($it | split -r ",") } | each { ($it | trim) } | where { $it }
+} else {
+    $manifests.keys
+}) | list)
+for crate in $named {
+    if !($manifests | contains $crate) {
+        throw "There is no crate named $crate. The crates are $((($manifests.keys | list) | join ", "))."
+    }
+}
+# What each crate is incremented by: those named as asked, and with a breaking change, those depending on them (and on
+# those) the same, since a crate handing on a dependency's types changes its own API with it
+let kind = (if $major {
+    "major"
+} else if $minor {
+    "minor"
+} else {
+    "patch"
+})
+let bumps = {}
+for crate in $named {
+    let bumps[$crate] = $kind
+}
+if $major || $minor {
+    let queue = (($named | list) | list)
+    while $queue.count {
+        for dependent in ($dependents[(var-shift queue)] | list) {
+            if $dependent && !($bumps | contains $dependent) {
+                let bumps[$dependent] = $kind
+                let queue += [$dependent]
+            }
+        }
+    }
+}
+# A manifest's package version, from its text
+fn Get-Version(text) {
+    let text = (str $text)
+    let found = (regex-match $rgxversion $text)
+    if $found.Success {
+        "$($found.Groups[2].Value).$($found.Groups[3].Value).$($found.Groups[4].Value)"
+    }
+}
+# Whether $now is $was incremented by at least $bump (patch, minor or major)
+fn Test-Incremented(was, now, bump) {
+    let was = (str $was); let now = (str $now); let bump = (str $bump)
+    let a = (($was | split -r '\.') | list)
+    let b = (($now | split -r '\.') | list)
+    for ps_switch1 in ($bump | list) {
+        let ps_matched2 = false
+        if $ps_switch1 eqi "major" {
+            let ps_matched2 = true
+            return $b[0] gti $a[0]
+        }
+        if $ps_switch1 eqi "minor" {
+            let ps_matched2 = true
+            return $b[0] gti $a[0] || (($b[0] eqi $a[0] && $b[1] gti $a[1]))
+        }
+        if !$ps_matched2 {
+            return (version $now) gti (version $was)
+        }
+    }
+}
+# The version a crate is incremented from, when not its manifest's (incremented by less than asked since the last commit)
+let from = {}
+if $skipincremented {
+    global exitcode = 0
+    git -C $root --no-optional-locks rev-parse --verify --quiet HEAD &> /dev/null
+    let hascommit = !$exitcode
+    global exitcode = 0
+    for crate in ($bumps.keys | list) {
+        let path = $manifests[$crate]
+        let relative = ((relative-path $root $path) | replace '\' "/")
+        global exitcode = 0
+        let committed = git -C $root --no-optional-locks show "HEAD:$relative" 2> /dev/null
+        if $exitcode {
+            global exitcode = 0
+            # A crate new since the last commit isn't published yet: it goes out at the version it's written with, so
+            # it's left alone (incremented, it went up again on every run before the commit). With no commit yet,
+            # nothing to compare with
+            if $hascommit {
+                print -c darkgray "$crate: new since the last commit, left at its version"
+                ($bumps | substr 0 $crate)
+            }
+            continue
+        }
+        let was = Get-Version ($committed | join "\n")
+        let now = Get-Version (cat $path)
+        if (!$was || !$now) || $was eqi $now {
+            continue
+        }
+        if (Test-Incremented $was $now $bumps[$crate]) {
+            print -c darkgray "$crate: $now already, from $was in the last commit"
+            ($bumps | substr 0 $crate)
+        } else {
+            let from[$crate] = $was
+        }
+    }
+    if !$bumps.count {
+        print -c yellow "Every crate to increment was incremented already."
+    }
+}
+# Every manifest is read and checked before any is written, so a problem changes nothing
+let writes = {}
+let newversions = {}
+for crate in $bumps.keys {
+    let path = $manifests[$crate]
+    let text = (if ($writes | contains $path) {
+        $writes[$path]
+    } else {
+        cat $path
+    })
+    # The package's version: the first line starting with version, which is in [package]
+    let found = (regex-match $rgxversion $text)
+    if !$found.Success {
+        throw "No version was found in $path; nothing was changed."
+    }
+    let old = "$($found.Groups[2].Value).$($found.Groups[3].Value).$($found.Groups[4].Value)"
+    let base = (if ($from | contains $crate) {
+        $from[$crate]
+    } else {
+        $old
+    })
+    let ps_values3 = ((($base | split -r '\.') | list) | list)
+    let vmajor = $ps_values3[0]
+    let vminor = $ps_values3[1]
+    let vpatch = ($ps_values3 | skip 2)
+    for ps_switch4 in ($bumps[$crate] | list) {
+        let ps_matched5 = false
+        if $ps_switch4 eqi "major" {
+            let ps_matched5 = true
+            let vmajor += 1
+            let vminor = 0
+            let vpatch = 0
+        }
+        if $ps_switch4 eqi "minor" {
+            let ps_matched5 = true
+            let vminor += 1
+            let vpatch = 0
+        }
+        if !$ps_matched5 {
+            let vpatch += 1
+        }
+    }
+    let version = "$vmajor.$vminor.$vpatch"
+    let newversions[$crate] = $version
+    print -c green "$crate: $old -> $version"
+    let writes[$path] = (((($text | substr 0 $found.Index) + $found.Groups[1].Value) + $version) + $found.Groups[5].Value) + ($text | substr ($found.Index + $found.length))
+}
+# The version the others depend on each crate at, for those others depend on (a crate in another's dependencies
+# must be in [workspace.dependencies], which gives the version)
+let workspacenew = (if ($writes | contains $workspace) {
+    $writes[$workspace]
+} else {
+    $workspacetext
+})
+for crate in $newversions.keys {
+    let rgxdependency = "(?m)^($crate\\s*=\\s*\\{[^}\\n]*version\\s*=\\s*\")([0-9.]+)(\")"
+    if !($workspacenew =~ $rgxdependency) {
+        if $dependents[$crate] {
+            throw "$crate's version wasn't found in [workspace.dependencies] of $workspace; nothing was changed."
+        }
+        continue
+    }
+    let workspacenew = ($workspacenew | replace -r --count 1 $rgxdependency "\${1}$($newversions[$crate])\${3}")
+}
+if $workspacenew nei $workspacetext {
+    let writes[$workspace] = $workspacenew
+}
+for path in $writes.keys {
+    save -n $path $writes[$path]
+    print -c green "Updated - $path"
+}

@@ -138,41 +138,42 @@ def mode(packet):
     return 'S' if config < 12 else 'H' if config < 16 else 'C'
 
 
-# SILK narrowband, 20 ms
-make('silk_nb_mono', [speech(0.4, 8000)], 8000, ['-application', 'voip', '-b:a', '8k'])
-# SILK mediumband, 10 ms
-make('silk_mb_mono_10ms', [speech(0.3, 12000)], 12000, ['-application', 'voip', '-b:a', '12k', '-frame_duration', '10'])
-# SILK wideband stereo (mid and side), 60 ms frames
-make('silk_stereo_60ms', [speech(0.3, 16000), music(0.3, 16000)], 16000, ['-application', 'voip', '-b:a', '20k', '-frame_duration', '60'])
-# Hybrid stereo: speech at 48 kHz at a middling rate
-make('hybrid_stereo', [speech(0.3, 48000), [0.5 * v for v in speech(0.3, 48000)]], 48000, ['-application', 'voip', '-b:a', '32k'])
-# CELT stereo at a high rate
-make('celt_stereo', [music(0.25, 48000), music(0.25, 48000, 1)], 48000, ['-b:a', '128k'])
-# CELT 2.5 ms frames
-make('celt_mono_2_5ms', [music(0.15, 48000)], 48000, ['-b:a', '96k', '-frame_duration', '2.5'])
-# CELT 60 ms: three 20 ms frames per packet
-make('celt_mono_60ms', [music(0.3, 48000)], 48000, ['-b:a', '64k', '-frame_duration', '60'])
-# 5.1: four streams, two of them coupled
-make('surround51', [music(0.1, 48000, c) for c in range(6)], 48000, ['-b:a', '160k'], layout='5.1')
+if __name__ == '__main__':
+    # SILK narrowband, 20 ms
+    make('silk_nb_mono', [speech(0.4, 8000)], 8000, ['-application', 'voip', '-b:a', '8k'])
+    # SILK mediumband, 10 ms
+    make('silk_mb_mono_10ms', [speech(0.3, 12000)], 12000, ['-application', 'voip', '-b:a', '12k', '-frame_duration', '10'])
+    # SILK wideband stereo (mid and side), 60 ms frames
+    make('silk_stereo_60ms', [speech(0.3, 16000), music(0.3, 16000)], 16000, ['-application', 'voip', '-b:a', '20k', '-frame_duration', '60'])
+    # Hybrid stereo: speech at 48 kHz at a middling rate
+    make('hybrid_stereo', [speech(0.3, 48000), [0.5 * v for v in speech(0.3, 48000)]], 48000, ['-application', 'voip', '-b:a', '32k'])
+    # CELT stereo at a high rate
+    make('celt_stereo', [music(0.25, 48000), music(0.25, 48000, 1)], 48000, ['-b:a', '128k'])
+    # CELT 2.5 ms frames
+    make('celt_mono_2_5ms', [music(0.15, 48000)], 48000, ['-b:a', '96k', '-frame_duration', '2.5'])
+    # CELT 60 ms: three 20 ms frames per packet
+    make('celt_mono_60ms', [music(0.3, 48000)], 48000, ['-b:a', '64k', '-frame_duration', '60'])
+    # 5.1: four streams, two of them coupled
+    make('surround51', [music(0.1, 48000, c) for c in range(6)], 48000, ['-b:a', '160k'], layout='5.1')
 
-# Mode switches. The encoder only switches after a second or so of new sound, so a long file is made, and the packets
-# around each switch (which carry the redundant frames that smooth it) are kept; then a run of SILK packets from a
-# second file, so CELT goes to SILK and SILK to hybrid with no redundancy (the decoder's own cross-fades)
-long_sound = speech(1.5, 48000) + music(1.5, 48000) + speech(1.5, 48000)
-encode('switch_long', [long_sound], 48000, ['-b:a', '24k'])
-encode('switch_silk', [long_sound], 48000, ['-application', 'voip', '-b:a', '10k'])
-hybrid_celt = ogg_packets('switch_long.opus')
-silk = ogg_packets('switch_silk.opus')[2:]
-audio = hybrid_celt[2:]
-modes = ''.join(mode(p) for p in audio)
-h_to_c = modes.index('HC') + 1
-c_to_h = modes.index('CH', h_to_c) + 1
-kept = audio[h_to_c - 6:h_to_c + 6] + audio[c_to_h - 8:c_to_h - 2] + silk[100:106] + audio[c_to_h - 2:c_to_h + 6]
-granules, total = [0, 0], 0
-for p in kept:
-    total += samples(p)
-    granules.append(total)
-write_ogg('switching_mono.opus', hybrid_celt[:2] + kept, granules)
-os.remove('switch_long.opus')
-os.remove('switch_silk.opus')
-reference('switching_mono')
+    # Mode switches. The encoder only switches after a second or so of new sound, so a long file is made, and the packets
+    # around each switch (which carry the redundant frames that smooth it) are kept; then a run of SILK packets from a
+    # second file, so CELT goes to SILK and SILK to hybrid with no redundancy (the decoder's own cross-fades)
+    long_sound = speech(1.5, 48000) + music(1.5, 48000) + speech(1.5, 48000)
+    encode('switch_long', [long_sound], 48000, ['-b:a', '24k'])
+    encode('switch_silk', [long_sound], 48000, ['-application', 'voip', '-b:a', '10k'])
+    hybrid_celt = ogg_packets('switch_long.opus')
+    silk = ogg_packets('switch_silk.opus')[2:]
+    audio = hybrid_celt[2:]
+    modes = ''.join(mode(p) for p in audio)
+    h_to_c = modes.index('HC') + 1
+    c_to_h = modes.index('CH', h_to_c) + 1
+    kept = audio[h_to_c - 6:h_to_c + 6] + audio[c_to_h - 8:c_to_h - 2] + silk[100:106] + audio[c_to_h - 2:c_to_h + 6]
+    granules, total = [0, 0], 0
+    for p in kept:
+        total += samples(p)
+        granules.append(total)
+    write_ogg('switching_mono.opus', hybrid_celt[:2] + kept, granules)
+    os.remove('switch_long.opus')
+    os.remove('switch_silk.opus')
+    reference('switching_mono')

@@ -15,14 +15,19 @@ pub struct MultistreamDecoder {
 }
 
 impl MultistreamDecoder {
-    /// A decoder for the streams and channels `head` describes.
+    /// A decoder for the streams and channels `head` describes, at 48 kHz.
     pub fn new(head: &OpusHead) -> Result<MultistreamDecoder, OpusError> {
+        MultistreamDecoder::with_rate(head, 48000)
+    }
+
+    /// A decoder for the streams and channels `head` describes, at `rate` (one of [`RATES`](crate::RATES)).
+    pub fn with_rate(head: &OpusHead, rate: u32) -> Result<MultistreamDecoder, OpusError> {
         let streams = usize::from(head.stream_count);
         let coupled = usize::from(head.coupled_count);
         if streams == 0 || coupled > streams || head.mapping.len() != usize::from(head.channels) || head.channels == 0 {
             return Err(OpusError::BadHeader("its stream counts don't add up"));
         }
-        let decoders = (0..streams).map(|s| Decoder::new(if s < coupled { 2 } else { 1 })).collect::<Result<Vec<_>, _>>()?;
+        let decoders = (0..streams).map(|s| Decoder::with_rate(if s < coupled { 2 } else { 1 }, rate)).collect::<Result<Vec<_>, _>>()?;
         Ok(MultistreamDecoder { decoders, coupled, mapping: head.mapping.clone() })
     }
 
@@ -36,12 +41,26 @@ impl MultistreamDecoder {
         self.decoders.iter_mut().for_each(Decoder::reset);
     }
 
-    /// Decodes a packet to interleaved samples at 48 kHz, in the stream's channel order.
+    /// Decodes a packet to interleaved samples at the decoder's rate, in the stream's channel order.
     pub fn decode(&mut self, packet: &[u8]) -> Result<Vec<f32>, OpusError> {
+        self.decode_any(packet, None)
+    }
+
+    /// Decodes `samples` samples per channel in place of a lost packet from the forward error correction data in
+    /// `packet`, the packet after it, as [`Decoder::decode_fec`] does for each stream.
+    pub fn decode_fec(&mut self, packet: &[u8], samples: usize) -> Result<Vec<f32>, OpusError> {
+        self.decode_any(packet, Some(samples))
+    }
+
+    /// A packet decoded, or with `fec`, so many samples from its forward error correction data.
+    fn decode_any(&mut self, packet: &[u8], fec: Option<usize>) -> Result<Vec<f32>, OpusError> {
         if packet.is_empty() {
             let mut outs = Vec::new();
             for d in self.decoders.iter_mut() {
-                outs.push(d.decode(&[])?);
+                outs.push(match fec {
+                    Some(samples) => d.conceal(samples)?,
+                    None => d.decode(&[])?,
+                });
             }
             return Ok(self.interleave(&outs));
         }
@@ -54,7 +73,10 @@ impl MultistreamDecoder {
         let mut frames = None;
         for (s, d) in self.decoders.iter_mut().enumerate() {
             let rest = packet.get(at..).filter(|r| !r.is_empty()).ok_or(OpusError::InvalidPacket)?;
-            let (pcm, used) = d.decode_packet(rest, s + 1 != streams)?;
+            let (pcm, used) = match fec {
+                Some(samples) => d.decode_fec_packet(rest, s + 1 != streams, samples)?,
+                None => d.decode_packet(rest, s + 1 != streams)?,
+            };
             let n = pcm.len() / d.channels();
             if *frames.get_or_insert(n) != n {
                 return Err(OpusError::InvalidPacket);

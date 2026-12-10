@@ -1,3 +1,3 @@
 # fabric_audio
 
-Fabric Media's audio output: ALSA on Linux (PipeWire and PulseAudio through it, loaded when first used), WASAPI on Windows and Core Audio on macOS, with no outside crates. Part of [Fabric Media](https://github.com/Wyrdloom/FabricMedia).
+Fabric Media's audio output: ALSA on Linux (PipeWire and PulseAudio through it, loaded when first used), WASAPI on Windows and Core Audio on macOS, with no outside crates. `Player` plays one sound from a thread of its own (pause, resume, stop, seek, position, volume); `Mixer` plays any number at once, as a game plays its sound effects and music: each a `Source` (samples in memory, or a stream made as it plays) with its own rate, channels, volume and speed, turned to the output's rate and channels and added in, until it ends or is stopped. Part of [Fabric Media](https://github.com/Wyrdloom/FabricMedia).

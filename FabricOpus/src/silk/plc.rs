@@ -338,7 +338,7 @@ mod tests {
     fn state() -> ChannelState {
         let mut st = ChannelState::new();
         st.nb_subfr = 4;
-        st.set_fs(16);
+        st.set_fs(16, 48000);
         st
     }
 
@@ -382,7 +382,7 @@ mod tests {
         let mut dec = crate::range::RangeDecoder::new(&bytes);
         for _ in 0..6 {
             let mut frame = [0i16; 320];
-            st.decode_frame(&mut dec, &mut frame, true, 0);
+            st.decode_frame(&mut dec, &mut frame, super::super::Lost::Packet, 0);
             assert!((100..=288).contains(&st.lag_prev));
             energies.push(frame.iter().map(|&v| i64::from(v) * i64::from(v)).sum::<i64>());
         }

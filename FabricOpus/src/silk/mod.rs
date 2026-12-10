@@ -1,6 +1,7 @@
 //! The SILK layer (RFC 6716 section 4.2; `dec_API.c` and what it calls), in fixed point as the reference decodes it:
 //! per Opus frame, one to three 10 or 20 ms SILK frames per channel (mid and side for stereo), with their LBRR
-//! (redundancy) data skipped, decoded at 8, 12 or 16 kHz, turned from mid/side to left/right, and resampled to 48 kHz.
+//! (redundancy) data skipped, or decoded in place of a lost packet's frames, decoded at 8, 12 or 16 kHz, turned from
+//! mid/side to left/right, and resampled to the decoder's rate (8, 12, 16, 24 or 48 kHz).
 
 mod frame;
 mod lpc;
@@ -48,6 +49,8 @@ pub struct ChannelState {
     pub lag_prev: i32,
     pub last_gain_index: i8,
     pub fs_khz: i32,
+    /// The rate resampled to.
+    fs_api: i32,
     pub nb_subfr: usize,
     pub frame_length: usize,
     pub subfr_length: usize,
@@ -83,6 +86,7 @@ impl ChannelState {
             lag_prev: 0,
             last_gain_index: 0,
             fs_khz: 0,
+            fs_api: 0,
             nb_subfr: 0,
             frame_length: 0,
             subfr_length: 0,
@@ -112,12 +116,13 @@ impl ChannelState {
         st
     }
 
-    /// Sets the internal rate (8, 12 or 16 kHz) and frame size (`decoder_set_fs.c`).
-    fn set_fs(&mut self, fs_khz: i32) {
+    /// Sets the internal rate (8, 12 or 16 kHz), the rate resampled to, and frame size (`decoder_set_fs.c`).
+    fn set_fs(&mut self, fs_khz: i32, fs_api: i32) {
         self.subfr_length = 5 * fs_khz as usize;
         let frame_length = self.nb_subfr * self.subfr_length;
-        if self.fs_khz != fs_khz {
-            self.resampler = Resampler::new(fs_khz * 1000);
+        if self.fs_khz != fs_khz || self.fs_api != fs_api {
+            self.resampler = Resampler::new(fs_khz * 1000, fs_api);
+            self.fs_api = fs_api;
         }
         if self.fs_khz != fs_khz || frame_length != self.frame_length {
             self.pitch_contour_icdf = match (fs_khz == 8, self.nb_subfr == 4) {
@@ -152,12 +157,18 @@ impl ChannelState {
         }
     }
 
-    /// Decodes (or, with `lost`, conceals) one frame into `out` (`decode_frame.c`).
-    fn decode_frame(&mut self, dec: &mut RangeDecoder, out: &mut [i16], lost: bool, cond_coding: i32) -> usize {
+    /// Decodes one frame into `out`, or its LBRR copy (with `Lost::Fec`, where it has one), or conceals it
+    /// (`decode_frame.c`).
+    fn decode_frame(&mut self, dec: &mut RangeDecoder, out: &mut [i16], lost: Lost, cond_coding: i32) -> usize {
         let mut ctrl = Control::default();
         let mut l = self.frame_length;
-        if !lost {
-            frame::decode_indices(self, dec, self.n_frames_decoded, false, cond_coding);
+        let coded = match lost {
+            Lost::No => true,
+            Lost::Fec => self.lbrr_flags.get(self.n_frames_decoded).copied().unwrap_or(false),
+            Lost::Packet => false,
+        };
+        if coded {
+            frame::decode_indices(self, dec, self.n_frames_decoded, lost == Lost::Fec, cond_coding);
             let mut pulses = [0i32; 320];
             frame::decode_pulses(dec, &mut pulses, self.indices.signal_type, self.indices.quant_offset_type, self.frame_length);
             frame::decode_parameters(self, &mut ctrl, cond_coding);
@@ -188,6 +199,18 @@ struct StereoState {
     s_side: [i16; 2],
 }
 
+/// Whether a frame is decoded, or its packet was lost (`lostFlag`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Lost {
+    /// Decoded from its packet.
+    No,
+    /// Lost: concealed.
+    Packet,
+    /// Lost, and decoded from the LBRR (forward error correction) copy of it in the packet after (concealed where that
+    /// packet has none).
+    Fec,
+}
+
 /// Why SILK couldn't decode a frame.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SilkError {
@@ -195,7 +218,7 @@ pub enum SilkError {
     BadArgument,
 }
 
-/// The SILK decoder for one Opus stream (`silk_decoder`), always resampling to 48 kHz.
+/// The SILK decoder for one Opus stream (`silk_decoder`), resampling to the rate `DecodeControl` gives.
 #[derive(Clone, Debug)]
 pub struct SilkDecoder {
     channels: [ChannelState; 2],
@@ -214,6 +237,8 @@ pub struct DecodeControl {
     pub payload_ms: usize,
     /// 8000, 12000 or 16000.
     pub internal_rate: i32,
+    /// The rate decoded to: 8000, 12000, 16000, 24000 or 48000.
+    pub api_rate: i32,
 }
 
 fn stereo_decode_pred(dec: &mut RangeDecoder) -> [i32; 2] {
@@ -289,9 +314,9 @@ impl SilkDecoder {
         self.prev_decode_only_middle = false;
     }
 
-    /// Decodes one SILK frame (10 or 20 ms) of every channel, at 48 kHz, appending interleaved samples to `out`.
-    /// `new_packet` is set for an Opus frame's first SILK frame; `lost` conceals one instead.
-    pub fn decode(&mut self, ctl: &DecodeControl, lost: bool, new_packet: bool, dec: &mut RangeDecoder, out: &mut Vec<i16>)
+    /// Decodes one SILK frame (10 or 20 ms) of every channel, at the API rate, appending interleaved samples to `out`.
+    /// `new_packet` is set for an Opus frame's first SILK frame; `lost` conceals one instead, or decodes its LBRR copy.
+    pub fn decode(&mut self, ctl: &DecodeControl, lost: Lost, new_packet: bool, dec: &mut RangeDecoder, out: &mut Vec<i16>)
         -> Result<usize, SilkError> {
         let nch = ctl.channels_internal.clamp(1, 2);
         let api = ctl.channels_api.clamp(1, 2);
@@ -317,7 +342,7 @@ impl SilkDecoder {
                 if fs_khz != 8 && fs_khz != 12 && fs_khz != 16 {
                     return Err(SilkError::BadArgument);
                 }
-                ch.set_fs(fs_khz);
+                ch.set_fs(fs_khz, ctl.api_rate);
             }
         }
         if api == 2 && nch == 2 && (self.n_channels_api == 1 || self.n_channels_internal == 1) {
@@ -328,7 +353,7 @@ impl SilkDecoder {
         self.n_channels_api = api;
         self.n_channels_internal = nch;
 
-        if !lost && self.channels[0].n_frames_decoded == 0 {
+        if lost != Lost::Packet && self.channels[0].n_frames_decoded == 0 {
             for ch in self.channels.iter_mut().take(nch) {
                 for i in 0..ch.n_frames_per_packet {
                     ch.vad_flags[i] = dec.bit_logp(1);
@@ -349,8 +374,8 @@ impl SilkDecoder {
                     }
                 }
             }
-            // Skip the LBRR data (we don't decode forward error correction)
-            for i in 0..self.channels[0].n_frames_per_packet {
+            // Decoding the packet itself skips the LBRR data (the copies of the frames before, for a lost packet)
+            for i in (0..self.channels[0].n_frames_per_packet).filter(|_| lost == Lost::No) {
                 for n in 0..nch {
                     if self.channels[n].lbrr_flags[i] {
                         if nch == 2 && n == 0 {
@@ -371,11 +396,13 @@ impl SilkDecoder {
 
         let mut ms_pred_q13 = [0i32; 2];
         let mut decode_only_middle = false;
+        let idx = self.channels[0].n_frames_decoded.min(MAX_FRAMES_PER_PACKET - 1);
         if nch == 2 {
-            if !lost {
+            if lost == Lost::No || (lost == Lost::Fec && self.channels[0].lbrr_flags[idx]) {
                 ms_pred_q13 = stereo_decode_pred(dec);
-                let idx = self.channels[0].n_frames_decoded.min(MAX_FRAMES_PER_PACKET - 1);
-                if !self.channels[1].vad_flags[idx] {
+                // (For LBRR data, the mid-only flag is there only when the side channel has no LBRR frame)
+                let side_coded = if lost == Lost::No { self.channels[1].vad_flags[idx] } else { self.channels[1].lbrr_flags[idx] };
+                if !side_coded {
                     decode_only_middle = dec.icdf(&STEREO_ONLY_CODE_MID_ICDF, 8) != 0;
                 }
             } else {
@@ -391,7 +418,13 @@ impl SilkDecoder {
             ch.prev_signal_type = TYPE_NO_VOICE_ACTIVITY;
             ch.first_frame_after_reset = true;
         }
-        let has_side = if !lost { !decode_only_middle } else { !self.prev_decode_only_middle };
+        let has_side = match lost {
+            Lost::No => !decode_only_middle,
+            _ => {
+                !self.prev_decode_only_middle
+                    || (nch == 2 && lost == Lost::Fec && self.channels[1].lbrr_flags.get(self.channels[1].n_frames_decoded).copied().unwrap_or(false))
+            }
+        };
 
         let frame_len = self.channels[0].frame_length;
         let mut samples = [vec![0i16; frame_len + 2], vec![0i16; frame_len + 2]];
@@ -401,6 +434,8 @@ impl SilkDecoder {
                 let frame_index = self.channels[0].n_frames_decoded as isize - n as isize;
                 let cond = if frame_index <= 0 {
                     CODE_INDEPENDENTLY
+                } else if lost == Lost::Fec {
+                    if self.channels[n].lbrr_flags[(frame_index - 1) as usize] { CODE_CONDITIONALLY } else { CODE_INDEPENDENTLY }
                 } else if n > 0 && self.prev_decode_only_middle {
                     CODE_INDEPENDENTLY_NO_LTP_SCALING
                 } else {
@@ -435,20 +470,20 @@ impl SilkDecoder {
                 resampled[1] = resampled[0].clone();
             }
         }
-        let n48 = resampled[0].len();
-        for i in 0..n48 {
+        let n_api = resampled[0].len();
+        for i in 0..n_api {
             for r in resampled.iter().take(api) {
                 out.push(r.get(i).copied().unwrap_or(0));
             }
         }
-        if lost {
+        if lost == Lost::Packet {
             for ch in self.channels.iter_mut().take(self.n_channels_internal) {
                 ch.last_gain_index = 10;
             }
         } else {
             self.prev_decode_only_middle = decode_only_middle;
         }
-        Ok(n48)
+        Ok(n_api)
     }
 }
 
@@ -474,12 +509,12 @@ mod tests {
                         (seed >> 16) as u8
                     }).collect();
                     let mut dec = RangeDecoder::new(&bytes);
-                    let ctl = DecodeControl { channels_api: channels, channels_internal: channels, payload_ms: ms, internal_rate: rate };
+                    let ctl = DecodeControl { channels_api: channels, channels_internal: channels, payload_ms: ms, internal_rate: rate, api_rate: 48000 };
                     let mut out = Vec::new();
                     let mut first = true;
                     let mut total = 0;
                     while total < ms * 48 {
-                        total += d.decode(&ctl, false, first, &mut dec, &mut out).unwrap();
+                        total += d.decode(&ctl, Lost::No, first, &mut dec, &mut out).unwrap();
                         first = false;
                     }
                     assert_eq!(out.len(), ms * 48 * channels, "{rate} {ms}");
@@ -493,13 +528,13 @@ mod tests {
         let mut d = SilkDecoder::new();
         let bytes = [0u8; 4];
         let mut dec = RangeDecoder::new(&bytes);
-        let ctl = DecodeControl { channels_api: 1, channels_internal: 1, payload_ms: 20, internal_rate: 16000 };
+        let ctl = DecodeControl { channels_api: 1, channels_internal: 1, payload_ms: 20, internal_rate: 16000, api_rate: 48000 };
         let mut out = Vec::new();
         for _ in 0..5 {
-            assert_eq!(d.decode(&ctl, true, true, &mut dec, &mut out), Ok(960));
+            assert_eq!(d.decode(&ctl, Lost::Packet, true, &mut dec, &mut out), Ok(960));
         }
         let bad = DecodeControl { payload_ms: 30, ..ctl };
-        assert_eq!(d.decode(&bad, false, true, &mut dec, &mut out), Err(SilkError::BadArgument));
+        assert_eq!(d.decode(&bad, Lost::No, true, &mut dec, &mut out), Err(SilkError::BadArgument));
     }
 
     #[test]

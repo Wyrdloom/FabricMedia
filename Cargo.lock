@@ -78,7 +78,7 @@ dependencies = [
 
 [[package]]
 name = "fabric_system_codecs"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "fabric_vorbis"

@@ -279,7 +279,7 @@ fn run(mut sink: impl Sink, shared: &Shared, inbox: &Receiver<Command>) {
             continue;
         }
         for v in piece.iter_mut() {
-            *v = v.clamp(-1.0, 1.0);
+            *v = crate::player::within_one(*v);
         }
         if let Err(err) = sink.write(&piece) {
             if let Ok(mut e) = shared.error.lock() {
@@ -318,10 +318,12 @@ mod tests {
         }
     }
 
+    /// (The mixer last: it goes after what its thread may be waiting on, so a test that fails ends, rather than
+    /// waiting for a thread that waits for the test to take a piece.)
     struct Test {
-        mixer: Mixer,
         entered: Rx<()>,
         pieces: Rx<Vec<f32>>,
+        mixer: Mixer,
     }
 
     impl Test {
@@ -443,6 +445,20 @@ mod tests {
         t.ready();
         t.mixer.stop_all();
         assert!(t.take().iter().all(|&v| v == 0.75), "the one left");
+        t.done();
+    }
+
+    /// A sound whose samples aren't numbers (a float file's may be anything) is silence, not what the device is
+    /// given.
+    #[test]
+    fn samples_that_arent_numbers_are_silence() {
+        let t = Test::new(1000, 1);
+        t.mixer.play(Steady(f32::NAN), 1.0, 1.0);
+        t.ready();
+        assert!(t.take().iter().all(|&v| v == 0.0));
+        t.ready();
+        t.mixer.stop_all();
+        t.take();
         t.done();
     }
 

@@ -68,6 +68,14 @@ use refs::{RefSlot, SavedFrame};
 use sequence::SequenceHeader;
 use tile::{TileBounds, TileDecoder};
 
+/// The most pixels a frame may have (8192 by 8192, past every AV1 level): a sequence header that names no level can
+/// say 16384 by 16384, which would ask for gigabytes before a single block was read.
+pub const MOST_PIXELS: usize = 8192 * 8192;
+
+/// The most frames a temporal unit may show: it shows one for each spatial layer, of which a stream has four at
+/// most, and twice that leaves room for units packed loosely.
+const MOST_SHOWN: usize = 8;
+
 /// Why a temporal unit couldn't be decoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Av1Error {
@@ -77,7 +85,8 @@ pub enum Av1Error {
     NoSequenceHeader,
     /// The first frame given wasn't a key frame, so there's nothing for it to build on.
     NoKeyFrame,
-    /// A frame larger than this decoder makes (16384 a side) or than the stream's level allows.
+    /// A frame larger than this decoder makes (16384 a side, [`MOST_PIXELS`] in all) or than the stream's level
+    /// allows.
     TooLarge { width: u32, height: u32 },
     /// Something this decoder doesn't do: what, in words.
     Unsupported(&'static str),
@@ -164,7 +173,15 @@ impl Decoder {
         while pos < temporal_unit.len() {
             let (obu, used) = obu::read(&temporal_unit[pos..])?;
             pos += used;
-            if let Err(e) = self.obu(&obu, &mut pictures) {
+            let mut done = self.obu(&obu, &mut pictures);
+            // (A header that shows a frame again is three bytes, so without this a unit of them would give a
+            // picture for every three of its bytes)
+            if done.is_ok() && pictures.len() > MOST_SHOWN {
+                done = Err(Av1Error::Corrupt(
+                    "a temporal unit shows more frames than it can",
+                ));
+            }
+            if let Err(e) = done {
                 self.frame = None;
                 self.seen_frame_header = false;
                 return Err(e);
@@ -369,7 +386,7 @@ impl Decoder {
                     v |= usize::from(b) << (8 * i);
                 }
                 rest = &rest[n..];
-                v + 1
+                v.saturating_add(1)
             };
             if size > rest.len() {
                 return Err(Av1Error::Truncated);

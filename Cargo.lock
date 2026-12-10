@@ -4,19 +4,19 @@ version = 4
 
 [[package]]
 name = "fabric_audio"
-version = "0.1.4"
+version = "0.1.5"
 
 [[package]]
 name = "fabric_av1"
-version = "0.1.1"
+version = "0.1.2"
 
 [[package]]
 name = "fabric_flac"
-version = "0.1.3"
+version = "0.1.4"
 
 [[package]]
 name = "fabric_matroska"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "fabric_flac",
  "fabric_vorbis",
@@ -24,7 +24,7 @@ dependencies = [
 
 [[package]]
 name = "fabric_media"
-version = "0.1.6"
+version = "0.1.7"
 dependencies = [
  "fabric_audio",
  "fabric_av1",
@@ -57,7 +57,7 @@ version = "0.1.2"
 
 [[package]]
 name = "fabric_mp4"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "fabric_flac",
 ]
@@ -78,11 +78,11 @@ dependencies = [
 
 [[package]]
 name = "fabric_system_codecs"
-version = "0.1.5"
+version = "0.1.6"
 
 [[package]]
 name = "fabric_vorbis"
-version = "0.1.2"
+version = "0.1.3"
 dependencies = [
  "fabric_ogg",
 ]
@@ -93,7 +93,7 @@ version = "0.1.2"
 
 [[package]]
 name = "fabric_vp9"
-version = "0.1.2"
+version = "0.1.3"
 
 [[package]]
 name = "fabric_wav"

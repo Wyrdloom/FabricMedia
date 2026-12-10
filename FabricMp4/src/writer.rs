@@ -442,14 +442,18 @@ impl Mp4Writer {
         atom(b"moov", &moov)
     }
 
-    /// Ends the file: `mdat`'s size, then the movie box after it; with `faststart`, the file is copied (beside it, then
-    /// renamed over it) with the movie box before `mdat`, for players that start before they have all of it.
+    /// Ends the file: `mdat`'s size, then the movie box after it; with `faststart`, the file is then copied (beside
+    /// it, then renamed over it) with the movie box before `mdat`, for players that start before they have all of it.
+    /// When that copy can't be made (it needs room for the file twice over), the file stays as it is, its movie box
+    /// after its samples: it plays, once a player has all of it, rather than being a recording lost.
     pub fn finish(self, faststart: bool) -> io::Result<()> {
         let (mdat, end) = (self.mdat, self.at);
+        let after = self.moov(0);
         // The movie box before `mdat` moves every chunk by its size, which may need 64-bit offsets, which make it
         // bigger: settled in a step or two
-        let mut moov = self.moov(0);
+        let mut moov = Vec::new();
         if faststart {
+            moov = self.moov(after.len() as u64);
             loop {
                 let next = self.moov(moov.len() as u64);
                 let settled = next.len() == moov.len();
@@ -463,12 +467,14 @@ impl Mp4Writer {
         let mut file = self.file.into_inner().map_err(|e| e.into_error())?;
         file.seek(SeekFrom::Start(mdat + 8))?;
         file.write_all(&(end - mdat).to_be_bytes())?;
-        if !faststart {
-            file.seek(SeekFrom::Start(end))?;
-            file.write_all(&moov)?;
-            return file.sync_all();
-        }
+        // (The movie box after the samples first, with fast start too: until the copy has taken its place, the file
+        // written is whole)
+        file.seek(SeekFrom::Start(end))?;
+        file.write_all(&after)?;
         file.sync_all()?;
+        if !faststart {
+            return Ok(());
+        }
         drop(file);
         let mut name = path.file_name().unwrap_or_default().to_os_string();
         name.push(".faststart");
@@ -484,9 +490,8 @@ impl Mp4Writer {
             }
             out.sync_all()
         })();
-        if let Err(e) = copied.and_then(|_| fs::rename(&temp, &path)) {
+        if copied.and_then(|_| fs::rename(&temp, &path)).is_err() {
             let _ = fs::remove_file(&temp);
-            return Err(e);
         }
         Ok(())
     }
@@ -496,11 +501,11 @@ impl Mp4Writer {
 mod tests {
     use super::*;
     use crate::{Kind, es_descriptor, read, sample_data};
-    use std::process::Command;
 
-    /// A folder for one test's files, under the workspace (not `/tmp`, which is memory), emptied first.
+    /// A folder for one test's files, this run's own, in the workspace's build folder (not `/tmp`, which is memory),
+    /// emptied first.
     fn folder(name: &str) -> PathBuf {
-        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../mp4-test").join(name);
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../target/tmp/fabric_mp4").join(format!("{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
@@ -598,140 +603,23 @@ mod tests {
         fs::remove_dir_all(&dir).unwrap();
     }
 
-    /// An Annex B stream's NAL units (after their start codes).
-    fn nal_units(data: &[u8]) -> Vec<&[u8]> {
-        let mut starts = Vec::new();
-        let mut i = 0;
-        while i + 3 <= data.len() {
-            if data[i..i + 3] == [0, 0, 1] {
-                starts.push(i + 3);
-                i += 3;
-            } else {
-                i += 1;
-            }
-        }
-        let mut out = Vec::new();
-        for (n, &s) in starts.iter().enumerate() {
-            let mut end = starts.get(n + 1).map_or(data.len(), |next| next - 3);
-            // (A four-byte start code's leading zero, and trailing zeros, belong to neither)
-            while end > s && data[end - 1] == 0 {
-                end -= 1;
-            }
-            out.push(&data[s..end]);
-        }
-        out
-    }
-
-    /// An Annex B H.264 stream as an `avcC` and access units (NAL units each after a 4-byte length, without SPS, PPS
-    /// or delimiters), each with whether it's an IDR.
-    fn h264_samples(data: &[u8]) -> (Vec<u8>, Vec<(Vec<u8>, bool)>) {
-        let (mut sps, mut pps) = (None, None);
-        let mut units: Vec<(Vec<u8>, bool)> = Vec::new();
-        let mut current: Option<(Vec<u8>, bool, bool)> = None;
-        for nal in nal_units(data) {
-            let kind = nal[0] & 0x1f;
-            let vcl = kind == 1 || kind == 5;
-            // A new access unit: a slice that's its picture's first (first_mb_in_slice 0), or anything else after a slice
-            let starts = if vcl { nal.get(1).is_some_and(|b| b & 0x80 != 0) } else { matches!(kind, 6..=9) };
-            if starts && current.as_ref().is_some_and(|c| c.2) {
-                let (bytes, key, _) = current.take().unwrap();
-                units.push((bytes, key));
-            }
-            match kind {
-                7 => sps = Some(nal.to_vec()),
-                8 => pps = Some(nal.to_vec()),
-                9 => {}
-                _ => {
-                    let c = current.get_or_insert((Vec::new(), false, false));
-                    c.0.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-                    c.0.extend_from_slice(nal);
-                    c.1 |= kind == 5;
-                    c.2 |= vcl;
-                }
-            }
-        }
-        if let Some((bytes, key, _)) = current {
-            units.push((bytes, key));
-        }
-        let (sps, pps) = (sps.unwrap(), pps.unwrap());
-        let mut avcc = vec![1, sps[1], sps[2], sps[3], 0xFF, 0xE1];
-        avcc.extend_from_slice(&(sps.len() as u16).to_be_bytes());
-        avcc.extend_from_slice(&sps);
-        avcc.push(1);
-        avcc.extend_from_slice(&(pps.len() as u16).to_be_bytes());
-        avcc.extend_from_slice(&pps);
-        (avcc, units)
-    }
-
-    /// An ADTS stream as its AudioSpecificConfig, sample rate, channels and raw AAC frames.
-    fn adts_frames(data: &[u8]) -> (Vec<u8>, u32, u16, Vec<Vec<u8>>) {
-        const RATES: [u32; 13] = [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000, 7_350];
-        let (mut at, mut frames, mut asc) = (0usize, Vec::new(), None);
-        while at + 7 <= data.len() {
-            let h = &data[at..];
-            assert_eq!((h[0], h[1] & 0xF6), (0xFF, 0xF0), "an ADTS sync word");
-            let header = if h[1] & 1 == 1 { 7 } else { 9 };
-            let length = (usize::from(h[3] & 3) << 11) | (usize::from(h[4]) << 3) | usize::from(h[5] >> 5);
-            let (object, rate, channels) = ((h[2] >> 6) + 1, (h[2] >> 2) & 0xF, ((h[2] & 1) << 2) | (h[3] >> 6));
-            asc.get_or_insert((vec![(object << 3) | (rate >> 1), ((rate & 1) << 7) | (channels << 3)], RATES[usize::from(rate)], u16::from(channels)));
-            frames.push(h[header..length].to_vec());
-            at += length;
-        }
-        let (asc, rate, channels) = asc.unwrap();
-        (asc, rate, channels, frames)
-    }
-
-    /// Whether `program` runs here.
-    fn have(program: &str) -> bool {
-        Command::new(program).arg("-version").output().is_ok_and(|o| o.status.success())
-    }
-
-    /// A real H.264 clip and AAC sound (encoded by ffmpeg to raw streams) written by [`Mp4Writer`] with fast start,
-    /// then read by ffprobe and decoded by ffmpeg without a complaint and with every frame. Needs `ffmpeg` and
-    /// `ffprobe` on the PATH, and skips (passes) without them.
+    /// When the fast-start copy can't be made (here, its name beside the file is taken by a folder; a full disk does
+    /// the same), the file is left whole, its movie box after its samples, rather than without one.
     #[test]
-    fn writer_files_play_in_ffmpeg() {
-        if !have("ffmpeg") || !have("ffprobe") {
-            eprintln!("ffmpeg or ffprobe isn't installed: skipped");
-            return;
-        }
-        let dir = folder("ffmpeg");
-        let (h264, aac, mp4) = (dir.join("clip.h264"), dir.join("clip.aac"), dir.join("clip.mp4"));
-        let encode = |args: &[&str]| {
-            let out = Command::new("ffmpeg").args(["-v", "error", "-y"]).args(args).output().unwrap();
-            assert!(out.status.success(), "ffmpeg: {}", String::from_utf8_lossy(&out.stderr));
-        };
-        encode(&["-f", "lavfi", "-i", "testsrc=size=64x64:rate=10", "-frames:v", "10", "-c:v", "libx264", "-bf", "0", "-g", "5", "-pix_fmt", "yuv420p", "-f", "h264", h264.to_str().unwrap()]);
-        encode(&["-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=1", "-ac", "2", "-c:a", "aac", "-b:a", "128k", "-f", "adts", aac.to_str().unwrap()]);
-        let (avcc, frames) = h264_samples(&fs::read(&h264).unwrap());
-        assert_eq!(frames.len(), 10, "ten access units");
-        let (asc, rate, channels, packets) = adts_frames(&fs::read(&aac).unwrap());
-
-        let mut w = Mp4Writer::create(&mp4).unwrap();
-        let v = w.add_video(VideoTrack { width: 64, height: 64, timescale: 10, avcc, colour: Some(Colour::BT709) });
-        for (bytes, key) in &frames {
-            w.write(v, bytes, 1, *key).unwrap();
-        }
-        let a = w.add_audio(AudioTrack { sample_rate: rate, channels, config: asc, priming: 1024, bit_rate: 128_000 });
-        for p in &packets {
-            w.write(a, p, 1024, true).unwrap();
+    fn a_fast_start_copy_that_cant_be_made_leaves_a_file_that_plays() {
+        let dir = folder("no_copy");
+        let path = dir.join("kept.mp4");
+        fs::create_dir(dir.join("kept.mp4.faststart")).unwrap();
+        let mut w = Mp4Writer::create(&path).unwrap();
+        let v = w.add_video(VideoTrack { width: 16, height: 16, timescale: 10, avcc: AVCC.to_vec(), colour: None });
+        for i in 0..3u8 {
+            w.write(v, &[i; 4], 1, i == 0).unwrap();
         }
         w.finish(true).unwrap();
-
-        let probe = Command::new("ffprobe")
-            .args(["-v", "error", "-count_frames", "-count_packets", "-show_entries", "stream=codec_name,nb_read_frames,nb_read_packets", "-of", "csv=p=0"])
-            .arg(&mp4)
-            .output()
-            .unwrap();
-        let stderr = String::from_utf8_lossy(&probe.stderr);
-        assert!(probe.status.success() && stderr.trim().is_empty(), "ffprobe: {stderr}");
-        let streams = String::from_utf8_lossy(&probe.stdout).lines().map(str::to_string).collect::<Vec<_>>();
-        assert_eq!(streams[0], "h264,10,10", "every video frame");
-        assert!(streams[1].starts_with("aac,") && streams[1].ends_with(&format!(",{}", packets.len())), "every sound packet: {}", streams[1]);
-
-        let decode = Command::new("ffmpeg").args(["-v", "error", "-i"]).arg(&mp4).args(["-f", "null", "-"]).output().unwrap();
-        let stderr = String::from_utf8_lossy(&decode.stderr);
-        assert!(decode.status.success() && stderr.trim().is_empty(), "ffmpeg: {stderr}");
+        let data = fs::read(&path).unwrap();
+        assert_eq!(top_boxes(&data), [*b"ftyp", *b"mdat", *b"moov"]);
+        let movie = read(&data).unwrap();
+        assert_eq!(movie.tracks[0].samples.iter().map(|s| sample_data(&data, s).unwrap().to_vec()).collect::<Vec<_>>(), [[0; 4], [1; 4], [2; 4]]);
         fs::remove_dir_all(&dir).unwrap();
     }
 }

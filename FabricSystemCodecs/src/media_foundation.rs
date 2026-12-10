@@ -64,6 +64,10 @@ pub(crate) const MF_E_NOTACCEPTING: HResult = 0xC00D_36B5_u32 as i32;
 pub(crate) const MF_E_TRANSFORM_NEED_MORE_INPUT: HResult = 0xC00D_6D72_u32 as i32;
 pub(crate) const MF_E_TRANSFORM_STREAM_CHANGE: HResult = 0xC00D_6D61_u32 as i32;
 pub(crate) const MF_E_NO_MORE_TYPES: HResult = 0xC00D_36B9_u32 as i32;
+/// How often a decoder may say it's full for one frame, what it has ready taken each time, before it's an error.
+const MOST_FULL: u32 = 8;
+/// How often a decoder may say its output's format changed with no frame between, before it's an error.
+const MOST_CHANGES: u32 = 8;
 const MFT_MESSAGE_COMMAND_FLUSH: u32 = 0;
 pub(crate) const MFT_MESSAGE_COMMAND_DRAIN: u32 = 1;
 pub(crate) const MFT_MESSAGE_NOTIFY_BEGIN_STREAMING: u32 = 0x1000_0000;
@@ -422,7 +426,7 @@ impl Transform {
             let mut t = Com::null();
             // SAFETY: the decoder gives its i-th output type, released with `t`.
             let hr = unsafe { (self.vtbl().get_output_available_type)(self.mft.0, 0, i, &mut t.0) };
-            if hr == MF_E_NO_MORE_TYPES || hr < 0 {
+            if hr == MF_E_NO_MORE_TYPES || hr < 0 || t.0.is_null() {
                 break;
             }
             if let Some(subtype) = get_guid(&t, &MF_MT_SUBTYPE) {
@@ -444,6 +448,9 @@ impl Transform {
         let mut t = Com::null();
         // SAFETY: the decoder gives its output type, released with `t`.
         check("Reading the decoder's output", unsafe { (self.vtbl().get_output_current_type)(self.mft.0, 0, &mut t.0) })?;
+        if t.0.is_null() {
+            return Err(CodecError::Decode(String::from("Windows' decoder said it gave its output's type, and gave none.")));
+        }
         Ok(t)
     }
 
@@ -455,10 +462,14 @@ impl Transform {
     /// Gives the decoder `data`, at `time`, first taking what it has ready when it's full (`ready` gets it).
     fn input(&self, data: &[u8], time: i64, ready: &mut dyn FnMut(&Transform) -> Result<(), CodecError>) -> Result<(), CodecError> {
         let sample = sample_of(self.api, data, time)?;
+        // (A decoder still full once what it has ready is taken, time after time, is refused rather than asked for
+        // ever)
+        let mut full = 0;
         loop {
             // SAFETY: the sample is one made here, holding the data.
             let hr = unsafe { (self.vtbl().process_input)(self.mft.0, 0, sample.0, 0) };
-            if hr == MF_E_NOTACCEPTING {
+            if hr == MF_E_NOTACCEPTING && full < MOST_FULL {
+                full += 1;
                 ready(self)?;
                 continue;
             }
@@ -469,6 +480,9 @@ impl Transform {
     /// The next output sample, None when the decoder needs more input; `changed` is told when its output's format
     /// changes (and then asked again).
     fn output(&self, changed: &mut dyn FnMut(&Transform) -> Result<(), CodecError>) -> Result<Option<Com>, CodecError> {
+        // (A decoder that says its format changed time after time, giving nothing, is refused rather than asked for
+        // ever)
+        let mut changes = 0;
         loop {
             let mut info = OutputStreamInfo { flags: 0, size: 0, alignment: 0 };
             // SAFETY: the decoder fills in its output stream's info.
@@ -480,26 +494,25 @@ impl Transform {
             // SAFETY: one output buffer, its sample made here or left for the decoder to give.
             let hr = unsafe { (self.vtbl().process_output)(self.mft.0, 0, 1, &mut buffer, &mut status) };
             drop(Com(buffer.events));
+            // (A sample of the decoder's own is held from here, so it's released whatever the decoder answered; the
+            // one made here is the one given back, which `given` still holds a reference to)
+            let sample = if provides { Com(buffer.sample) } else { given };
             if hr == MF_E_TRANSFORM_NEED_MORE_INPUT {
-                if provides {
-                    drop(Com(buffer.sample));
-                }
                 return Ok(None);
             }
             if hr == MF_E_TRANSFORM_STREAM_CHANGE {
-                if provides {
-                    drop(Com(buffer.sample));
+                changes += 1;
+                if changes > MOST_CHANGES {
+                    return Err(CodecError::Decode(String::from("Windows' decoder kept changing its output without giving a frame.")));
                 }
                 changed(self)?;
                 continue;
             }
             check("Decoding", hr)?;
-            return Ok(Some(if provides {
-                Com(buffer.sample)
-            } else {
-                // (The sample given back is the one made here, which `given` still holds a reference to)
-                given
-            }));
+            if sample.0.is_null() {
+                return Err(CodecError::Decode(String::from("Windows' decoder said it gave a sample, and gave none.")));
+            }
+            return Ok(Some(sample));
         }
     }
 }
@@ -663,11 +676,12 @@ impl Video {
             }
             None => data.to_vec(),
         };
-        self.send_sets = false;
         let mut pictures = Vec::new();
         let (subtype, format) = (&mut self.subtype, &mut self.format);
         let mut ready = |t: &Transform| take_pictures(t, subtype, format, &mut pictures);
         self.transform.input(&annex_b, tag, &mut ready)?;
+        // (Once the decoder has taken them: a frame it refused leaves the parameter sets to go before the next)
+        self.send_sets = false;
         take_pictures(&self.transform, &mut self.subtype, &mut self.format, &mut pictures)?;
         Ok(pictures)
     }
@@ -794,7 +808,7 @@ mod tests {
         /// How the next decoder made behaves.
         static PLAN: Cell<Plan> = const { Cell::new(Plan::SIMPLE) };
         /// What the decoders were given.
-        static LOG: RefCell<Log> = const { RefCell::new(Log { inputs: Vec::new(), messages: Vec::new(), input_type: None, outputs_set: Vec::new() }) };
+        static LOG: RefCell<Log> = const { RefCell::new(Log { inputs: Vec::new(), full: 0, messages: Vec::new(), input_type: None, outputs_set: Vec::new() }) };
         /// What a fake was asked that Windows' would refuse or that's a mistake (a fake can't panic: it's called
         /// across `extern "system"`).
         static PROBLEMS: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
@@ -816,10 +830,22 @@ mod tests {
         lazy: bool,
         /// After how many frames given its output's format changes (once).
         change_after: Option<usize>,
+        /// How many inputs it fails (E_FAIL) before it takes any.
+        fail_first: usize,
+        /// Whether, giving samples of its own, it gives one along with a failure (the caller's to release, as any).
+        sample_with_failure: bool,
+        /// Whether, giving samples of its own, it says it gave a frame and gives no sample.
+        no_sample: bool,
+        /// Whether, after the output types it offers, it says it has another and gives none.
+        null_type: bool,
+        /// Whether it says it gave the output type set, and gives none.
+        null_current_type: bool,
+        /// Whether its output's format changes every time it has a frame to give, so it never gives one.
+        always_changing: bool,
     }
 
     impl Plan {
-        const SIMPLE: Plan = Plan { hold: 1, provides: false, lazy: false, change_after: None };
+        const SIMPLE: Plan = Plan { hold: 1, provides: false, lazy: false, change_after: None, fail_first: 0, sample_with_failure: false, no_sample: false, null_type: false, null_current_type: false, always_changing: false };
     }
 
     /// A sample a decoder was given: its time and bytes.
@@ -831,6 +857,8 @@ mod tests {
     #[derive(Default)]
     struct Log {
         inputs: Vec<Input>,
+        /// How often a decoder said it was full.
+        full: u32,
         messages: Vec<u32>,
         input_type: Option<Store>,
         /// The subtype of each output type set.
@@ -1449,6 +1477,8 @@ mod tests {
         /// Whether it has refused input since it last gave a frame.
         refused: bool,
         given: usize,
+        /// Inputs it has failed.
+        failed: usize,
     }
 
     impl Decoder {
@@ -1503,6 +1533,10 @@ mod tests {
                     *out = make(&MEDIA_TYPE_VTBL, t);
                     S_OK
                 }
+                None if d.plan.null_type => {
+                    *out = std::ptr::null_mut();
+                    S_OK
+                }
                 None => MF_E_NO_MORE_TYPES,
             }
         }
@@ -1554,6 +1588,10 @@ mod tests {
         // SAFETY: `this` is a decoder, `out` where a new media type goes, the caller's reference.
         unsafe {
             match (stream, &decoder(this).output) {
+                (0, Some(_)) if decoder(this).plan.null_current_type => {
+                    *out = std::ptr::null_mut();
+                    S_OK
+                }
                 (0, Some(t)) => {
                     *out = make(&MEDIA_TYPE_VTBL, t.clone());
                     S_OK
@@ -1581,7 +1619,8 @@ mod tests {
     }
 
     /// Takes a frame (Annex B, its picture's luma the last unit's last byte) or AAC packet (refused when it starts
-    /// 0xFF, as damaged), unless it's full or draining. The sample's bytes are copied, so it holds no reference.
+    /// 0xFF, as damaged), unless it's full or draining, or planned to fail its first inputs. The sample's bytes are
+    /// copied, so it holds no reference.
     unsafe extern "system" fn process_input(this: *mut c_void, stream: u32, sample: *mut c_void, _flags: u32) -> HResult {
         // SAFETY: `this` is a decoder.
         let d = unsafe { decoder(this) };
@@ -1593,7 +1632,12 @@ mod tests {
         }
         if d.draining || d.held.len() >= d.plan.hold {
             d.refused = true;
+            LOG.with_borrow_mut(|log| log.full += 1);
             return MF_E_NOTACCEPTING;
+        }
+        if d.failed < d.plan.fail_first {
+            d.failed += 1;
+            return E_FAIL;
         }
         // SAFETY: the sample is one made by the fakes, read here.
         let (time, bytes) = unsafe { (sample_data(sample).time, sample_bytes(sample)) };
@@ -1616,7 +1660,8 @@ mod tests {
 
     /// Gives a frame held (video: the earliest time; AAC: the oldest) when it holds enough (and, lazy, has refused
     /// input) or is draining, into the caller's sample or a new one of its own; else asks for more input, which
-    /// ends a drain. Its format changes once, as planned, before a frame.
+    /// ends a drain. Its format changes once, as planned, before a frame. Planned to, it gives a sample of its own
+    /// with a failure, or says it gave a frame with no sample.
     unsafe extern "system" fn process_output(this: *mut c_void, _flags: u32, count: u32, buffers: *mut OutputDataBuffer, status: *mut u32) -> HResult {
         if count != 1 || buffers.is_null() || status.is_null() {
             return E_INVALIDARG;
@@ -1636,6 +1681,11 @@ mod tests {
         if !ready {
             d.draining = false;
             return MF_E_TRANSFORM_NEED_MORE_INPUT;
+        }
+        if d.plan.always_changing {
+            d.output = None;
+            out.status |= MFT_OUTPUT_DATA_BUFFER_FORMAT_CHANGE;
+            return MF_E_TRANSFORM_STREAM_CHANGE;
         }
         if d.plan.change_after == Some(d.given) && d.phase == 0 {
             // (The output's type is unset until the caller sets one of those offered now)
@@ -1658,8 +1708,17 @@ mod tests {
                 problem("a sample given to a decoder that gives its own");
                 return E_INVALIDARG;
             }
+            if d.plan.no_sample {
+                d.held.remove(next);
+                d.refused = false;
+                d.given += 1;
+                return S_OK;
+            }
             // (A new sample, whose reference is the caller's)
             out.sample = new_sample(bytes, time);
+            if d.plan.sample_with_failure {
+                return E_FAIL;
+            }
         } else {
             if out.sample.is_null() {
                 return E_INVALIDARG;
@@ -1755,7 +1814,7 @@ mod tests {
                 _ => return REGDB_E_CLASSNOTREG,
             };
             let plan = PLAN.get();
-            *out = make(&TRANSFORM_VTBL, Decoder { kind, plan, input: None, output: None, phase: 0, held: Vec::new(), draining: false, refused: false, given: 0 });
+            *out = make(&TRANSFORM_VTBL, Decoder { kind, plan, input: None, output: None, phase: 0, held: Vec::new(), draining: false, refused: false, given: 0, failed: 0 });
         }
         S_OK
     }
@@ -1945,7 +2004,7 @@ mod tests {
     /// change are read by the format set then.
     #[test]
     fn a_decoder_giving_its_own_samples_and_changing_format_is_followed() {
-        begin(Plan { hold: 2, provides: true, lazy: true, change_after: Some(2) });
+        begin(Plan { hold: 2, provides: true, lazy: true, change_after: Some(2), ..Plan::SIMPLE });
         let mut video = Video::open_with(&FAKE, VideoCodec::Hevc, &hvcc()).unwrap();
         let stored_order = [0, 2, 1, 4, 3, 5];
         let mut pictures = Vec::new();
@@ -1991,6 +2050,89 @@ mod tests {
         let mut framed = Video::open_with(&FAKE, VideoCodec::H264, &avcc()).unwrap();
         assert_eq!(framed.decode(&[0, 0, 0, 9, 0x65], 1).err(), Some(CodecError::Decode(String::from("A frame's units run past it."))));
         drop((video, framed));
+        all_released();
+    }
+
+    /// A decoder that says it's full however often what it has ready is taken is refused, not asked for ever.
+    #[test]
+    fn a_decoder_always_full_is_refused_not_asked_for_ever() {
+        begin(Plan { hold: 0, ..Plan::SIMPLE });
+        let mut video = Video::open_with(&FAKE, VideoCodec::H264, &avcc()).unwrap();
+        assert_eq!(video.decode(&stored(&h264_slice(0)), 0).err(), Some(CodecError::Decode(String::from("Decoding failed (HRESULT 0xc00d36b5)."))));
+        LOG.with_borrow(|log| {
+            assert_eq!(log.full, MOST_FULL + 1);
+            assert!(log.inputs.is_empty());
+        });
+        drop(video);
+        all_released();
+    }
+
+    /// A sample a decoder gives of its own along with a failure is released; a decoder that says it gave a frame and
+    /// gives no sample is an error, never a sample read that isn't there.
+    #[test]
+    fn a_sample_given_with_a_failure_is_released_and_none_given_is_an_error() {
+        begin(Plan { provides: true, sample_with_failure: true, ..Plan::SIMPLE });
+        let mut video = Video::open_with(&FAKE, VideoCodec::H264, &avcc()).unwrap();
+        assert_eq!(video.decode(&stored(&h264_slice(0)), 0).err(), Some(CodecError::Decode(String::from("Decoding failed (HRESULT 0x80004005)."))));
+        drop(video);
+        all_released();
+        begin(Plan { provides: true, no_sample: true, ..Plan::SIMPLE });
+        let mut video = Video::open_with(&FAKE, VideoCodec::H264, &avcc()).unwrap();
+        assert_eq!(video.decode(&stored(&h264_slice(0)), 0).err(), Some(CodecError::Decode(String::from("Windows' decoder said it gave a sample, and gave none."))));
+        drop(video);
+        all_released();
+    }
+
+    /// A decoder that says it has another output type and gives none is asked no further: the types it gave before
+    /// are chosen from.
+    #[test]
+    fn an_output_type_said_to_be_there_and_not_given_ends_the_types() {
+        begin(Plan { null_type: true, ..Plan::SIMPLE });
+        let mut video = Video::open_with(&FAKE, VideoCodec::H264, &avcc()).unwrap();
+        LOG.with_borrow(|log| assert!(log.outputs_set == [FORMAT_NV12]));
+        assert_eq!(tags(&video.decode(&stored(&h264_slice(0)), 0).unwrap()), [0]);
+        drop(video);
+        all_released();
+    }
+
+    /// A frame the decoder fails leaves the parameter sets to go before the next frame, which is the first it takes;
+    /// the one after goes without them.
+    #[test]
+    fn the_parameter_sets_go_again_after_a_frame_the_decoder_failed() {
+        begin(Plan { fail_first: 1, ..Plan::SIMPLE });
+        let mut video = Video::open_with(&FAKE, VideoCodec::H264, &avcc()).unwrap();
+        assert_eq!(video.decode(&stored(&h264_slice(0)), 0).err(), Some(CodecError::Decode(String::from("Decoding failed (HRESULT 0x80004005)."))));
+        assert_eq!(tags(&video.decode(&stored(&h264_slice(1)), 1).unwrap()), [1]);
+        assert_eq!(tags(&video.decode(&stored(&h264_slice(2)), 2).unwrap()), [2]);
+        assert_eq!(units(0), [SPS.to_vec(), PPS.to_vec(), h264_slice(1)]);
+        assert_eq!(units(1), [h264_slice(2)]);
+        drop(video);
+        all_released();
+    }
+
+    /// A decoder that says it gave its output's type and gives none is an error when a picture's format or a
+    /// sound's rate is read from it, never a type read that isn't there.
+    #[test]
+    fn an_output_type_said_to_be_given_and_not_is_an_error() {
+        begin(Plan { null_current_type: true, ..Plan::SIMPLE });
+        let none = Some(CodecError::Decode(String::from("Windows' decoder said it gave its output's type, and gave none.")));
+        let mut video = Video::open_with(&FAKE, VideoCodec::H264, &avcc()).unwrap();
+        assert_eq!(video.decode(&stored(&h264_slice(0)), 0).err(), none);
+        drop(video);
+        assert_eq!(decode_aac_with(&FAKE, &[0x12, 0x10], 2, &[&[0x10]]).err(), none);
+        all_released();
+    }
+
+    /// A decoder whose output's format changes every time it's asked for a frame is followed a few times, then
+    /// refused, not asked for ever.
+    #[test]
+    fn a_decoder_changing_its_format_for_ever_is_refused() {
+        begin(Plan { always_changing: true, ..Plan::SIMPLE });
+        let mut video = Video::open_with(&FAKE, VideoCodec::H264, &avcc()).unwrap();
+        assert_eq!(video.decode(&stored(&h264_slice(0)), 0).err(), Some(CodecError::Decode(String::from("Windows' decoder kept changing its output without giving a frame."))));
+        // (The type set when it opened, then once for each change followed)
+        LOG.with_borrow(|log| assert_eq!(log.outputs_set.len() as u32, 1 + MOST_CHANGES));
+        drop(video);
         all_released();
     }
 

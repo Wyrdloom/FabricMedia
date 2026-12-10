@@ -11,12 +11,11 @@
 
 use crate::CodecError;
 use crate::encode::{AudioSettings, EncodedSound, Packer, VideoSettings};
-use crate::ffmpeg::{Dl, LIBRARIES, Loader, function};
+use crate::ffmpeg::{Dl, EAGAIN, LIBRARIES, Loader, function};
 use std::ffi::{CStr, CString, c_char, c_int, c_uint, c_void};
 use std::sync::OnceLock;
 
-/// AVERROR(EAGAIN) and AVERROR_EOF, as `ffmpeg.rs` has them.
-const EAGAIN: c_int = -11;
+/// AVERROR_EOF, as `ffmpeg.rs` has it (and its AVERROR(EAGAIN) is used).
 const EOF: c_int = -0x2046_4F45;
 /// AV_HWDEVICE_TYPE_VAAPI.
 const HWDEVICE_VAAPI: c_int = 3;
@@ -608,5 +607,78 @@ mod tests {
         let l = layout(63).unwrap();
         // (The sample format right after the rate, the channel layout after it, as FFmpeg 9 has them)
         assert_eq!((l.ctx_sample_fmt - l.ctx_sample_rate, l.ctx_ch_layout - l.ctx_sample_fmt), (4, 4));
+    }
+
+    thread_local! {
+        /// The level the stand-in's log was set to.
+        static LOG_LEVEL: std::cell::Cell<c_int> = const { std::cell::Cell::new(0) };
+    }
+
+    unsafe extern "C" fn version_62() -> c_uint {
+        62 << 16 | 3 << 8
+    }
+
+    unsafe extern "C" fn version_63() -> c_uint {
+        63 << 16 | 1 << 8
+    }
+
+    unsafe extern "C" fn set_log_level(level: c_int) {
+        LOG_LEVEL.set(level);
+    }
+
+    /// Any other function: found, never called.
+    unsafe extern "C" fn other() {}
+
+    /// A stand-in loader: no library, or one libavcodec of a version, with every function but `lacking`.
+    struct StandIn {
+        version: Option<unsafe extern "C" fn() -> c_uint>,
+        lacking: &'static str,
+    }
+
+    impl Loader for StandIn {
+        fn open(&self, name: &CStr) -> Result<*mut c_void, Option<String>> {
+            match self.version {
+                Some(_) if name == c"libavcodec.so.63" => Ok(std::ptr::without_provenance_mut(8)),
+                _ => Err(Some(format!("{}: cannot open shared object file", name.to_string_lossy()))),
+            }
+        }
+
+        fn symbol(&self, _handle: *mut c_void, name: &CStr) -> *mut c_void {
+            match (name.to_bytes(), self.version) {
+                (name, _) if name == self.lacking.as_bytes() => std::ptr::null_mut(),
+                (b"avcodec_version", Some(version)) => version as *mut c_void,
+                (b"av_log_set_level", _) => set_log_level as unsafe extern "C" fn(c_int) as *mut c_void,
+                _ => other as unsafe extern "C" fn() as *mut c_void,
+            }
+        }
+    }
+
+    /// Why loading with `loader` was refused.
+    fn refused(loader: &StandIn) -> Option<CodecError> {
+        load(loader).err()
+    }
+
+    /// A computer without libavcodec is told to install ffmpeg, with what the loader said of the first name tried;
+    /// one whose libavcodec is another version, or lacks a function encoding needs, is told which. None is used.
+    #[test]
+    fn a_missing_or_unknown_libavcodec_says_what_is_needed() {
+        LOG_LEVEL.set(0);
+        let none = StandIn { version: None, lacking: "" };
+        assert_eq!(refused(&none), Some(CodecError::Missing(String::from("Encoding needs FFmpeg's libavcodec: install ffmpeg. (libavcodec.so.63: cannot open shared object file)"))));
+        let older = StandIn { version: Some(version_62), lacking: "" };
+        assert_eq!(refused(&older), Some(CodecError::Missing(String::from("Encoding without the ffmpeg program needs FFmpeg 9's libavcodec (63); this computer has 62."))));
+        let lacking = StandIn { version: Some(version_63), lacking: "av_hwframe_transfer_data" };
+        assert_eq!(refused(&lacking), Some(CodecError::Missing(String::from("This computer's libavcodec has no av_hwframe_transfer_data: install a newer ffmpeg."))));
+        let no_version = StandIn { version: Some(version_63), lacking: "avcodec_version" };
+        assert_eq!(refused(&no_version), Some(CodecError::Missing(String::from("This computer's libavcodec has no avcodec_version: install a newer ffmpeg."))));
+    }
+
+    /// A libavcodec of a known version with every function loads, by that version's layout, its log quieted.
+    #[test]
+    fn a_known_libavcodec_loads_with_its_layout_and_its_log_quieted() {
+        LOG_LEVEL.set(0);
+        let lib = load(&StandIn { version: Some(version_63), lacking: "" }).ok().unwrap();
+        assert_eq!(Some(lib.layout), layout(63));
+        assert_eq!(LOG_LEVEL.get(), -8);
     }
 }

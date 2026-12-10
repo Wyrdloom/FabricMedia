@@ -459,7 +459,8 @@ fn read_block(data: &[u8], body: Range<usize>, base: i64, scale: u64, group: Gro
                 }
                 // Fixed: all the same size
                 2 => sizes.resize(count - 1, (end.saturating_sub(at) / count) as i64),
-                // EBML: the first size, then each as a signed difference from the one before
+                // EBML: the first size, then each as a signed difference from the one before (none, for one frame)
+                _ if count == 1 => {}
                 _ => {
                     let (first, len) = vint(data, at, false)?;
                     at += len;
@@ -578,6 +579,16 @@ mod tests {
         assert_eq!(frames.iter().map(|f| f[0]).collect::<Vec<_>>(), [1, 2, 3, 4, 5, 6, 7, 8]);
         assert_eq!(file.frames.iter().map(|f| f.time / 1_000_000).collect::<Vec<_>>(), [15, 15, 15, 16, 16, 16, 17, 17]);
         assert!(file.frames[3].key && !file.frames[6].key);
+    }
+
+    /// A block laced the EBML way with one frame has no sizes: all that follows the count is the frame (its first
+    /// bytes were read as a size it doesn't have).
+    #[test]
+    fn an_ebml_laced_block_of_one_frame_is_all_frame() {
+        let cluster = el(&[0x1F, 0x43, 0xB6, 0x75], &el(&[0xA3], &[0x81, 0, 0, 0x06, 0, 0x81, 9, 9]));
+        let data = file_with(cluster);
+        let file = read(&data).unwrap();
+        assert_eq!(file.frames.iter().map(|f| file.frame_data(&data, f).unwrap().into_owned()).collect::<Vec<_>>(), [[0x81, 9, 9]]);
     }
 
     #[test]

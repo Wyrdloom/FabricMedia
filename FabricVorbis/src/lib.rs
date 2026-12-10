@@ -102,8 +102,23 @@ fn lookup1_values(entries: u32, dimensions: u32) -> u32 {
     r
 }
 
-/// The most values a codebook's vectors may hold together: far past any real encoder's (entries × dimensions).
-const MOST_VECTOR_VALUES: u64 = 1 << 24;
+/// The most entries a setup's codebooks may have together, and the most values their vectors may hold together
+/// (entries × dimensions): far past any real encoder's (a few tens of thousands), and a crafted setup of a few
+/// kilobytes can't ask for more (256 codebooks of 16 million entries each took gigabytes and minutes).
+const MOST_ENTRIES: u64 = 1 << 20;
+const MOST_VECTOR_VALUES: u64 = 1 << 22;
+
+/// What's left of [`MOST_ENTRIES`] and [`MOST_VECTOR_VALUES`] for a setup's codebooks yet to be read.
+struct Room {
+    entries: u64,
+    values: u64,
+}
+
+impl Room {
+    fn new() -> Room {
+        Room { entries: MOST_ENTRIES, values: MOST_VECTOR_VALUES }
+    }
+}
 
 /// A codebook: a Huffman tree over its entries, and their vectors when it has them.
 struct Codebook {
@@ -117,12 +132,13 @@ struct Codebook {
 }
 
 impl Codebook {
-    fn read(b: &mut Bits) -> Result<Codebook> {
+    fn read(b: &mut Bits, room: &mut Room) -> Result<Codebook> {
         if b.read(24)? != 0x56_4342 {
             return Err(VorbisError::Corrupt("a codebook doesn't start where one should"));
         }
         let dimensions = b.read(16)? as usize;
         let entries = b.read(24)?;
+        room.entries = room.entries.checked_sub(u64::from(entries)).ok_or(VorbisError::Corrupt("the codebooks have more entries than any real ones"))?;
         let mut lengths = vec![0u8; entries as usize];
         if b.bit()? {
             // Ordered: runs of entries of each length
@@ -160,9 +176,7 @@ impl Codebook {
                 if dimensions == 0 {
                     return Err(VorbisError::Corrupt("a codebook's lookup has no dimensions"));
                 }
-                if u64::from(entries) * dimensions as u64 > MOST_VECTOR_VALUES {
-                    return Err(VorbisError::Corrupt("a codebook's vectors are larger than any real one's"));
-                }
+                room.values = room.values.checked_sub(u64::from(entries) * dimensions as u64).ok_or(VorbisError::Corrupt("the codebooks' vectors are larger than any real ones"))?;
                 let values = if lookup == 1 { lookup1_values(entries, dimensions as u32) } else { entries * dimensions as u32 };
                 if u64::from(values) * u64::from(value_bits) > b.left() as u64 {
                     return Err(VorbisError::Truncated);
@@ -182,7 +196,8 @@ impl Codebook {
                             last = value;
                         }
                         vectors.push(value);
-                        divisor *= u64::from(values.max(1));
+                        // (Past the entries there's nothing more to divide by; and a lookup of type 2 doesn't use it)
+                        divisor = divisor.saturating_mul(u64::from(values.max(1)));
                     }
                 }
                 Some(vectors)
@@ -375,15 +390,18 @@ impl Floor {
                 used[low] = true;
                 used[high] = true;
                 used[i] = true;
-                final_y[i] = if val >= room {
+                let y = if val >= room {
                     if high_room > low_room { val - low_room + predicted } else { predicted - val + high_room - 1 }
                 } else if val % 2 == 1 {
                     predicted - (val + 1) / 2
                 } else {
                     predicted + val / 2
                 };
+                // (A valid stream's points are within the floor's range; a crafted one's, far outside it, overflowed
+                // the lines drawn between them)
+                final_y[i] = y.clamp(0, range - 1);
             } else {
-                final_y[i] = predicted;
+                final_y[i] = predicted.clamp(0, range - 1);
             }
         }
         let mut floor = vec![0i32; n];
@@ -498,13 +516,13 @@ impl Residue {
             }
             let channels = vectors.len();
             let mut joined = vec![vec![0.0f32; n * channels]];
-            self.decode_vectors(b, books, &mut joined, &[false], n * channels, 1)?;
+            end_of_packet_is_the_end(self.decode_vectors(b, books, &mut joined, &[false], n * channels, 1))?;
             for (i, v) in joined[0].iter().enumerate() {
                 vectors[i % channels][i / channels] += v;
             }
             return Ok(());
         }
-        self.decode_vectors(b, books, vectors, skip, n, self.kind)
+        end_of_packet_is_the_end(self.decode_vectors(b, books, vectors, skip, n, self.kind))
     }
 
     fn decode_vectors(&self, b: &mut Bits, books: &[Codebook], vectors: &mut [Vec<f32>], skip: &[bool], size: usize, kind: u32) -> Result<()> {
@@ -577,6 +595,15 @@ impl Residue {
     }
 }
 
+/// A packet that ends inside its residue is whole: what was read stands, and the rest is nothing (Vorbis I, 8.6.2;
+/// encoders cut packets short to keep to a bit rate).
+fn end_of_packet_is_the_end(read: Result<()>) -> Result<()> {
+    match read {
+        Err(VorbisError::Truncated) => Ok(()),
+        other => other,
+    }
+}
+
 /// A mapping: which floor and residue each channel uses (by submap), and the channels coupled.
 struct Mapping {
     coupling: Vec<(usize, usize)>,
@@ -628,8 +655,9 @@ impl Decoder {
         }
         let mut b = Bits::new(&setup[7..]);
         let mut books = Vec::new();
+        let mut room = Room::new();
         for _ in 0..=b.read(8)? {
-            books.push(Codebook::read(&mut b)?);
+            books.push(Codebook::read(&mut b, &mut room)?);
         }
         for _ in 0..=b.read(6)? {
             if b.read(16)? != 0 {
@@ -662,7 +690,11 @@ impl Decoder {
             if b.bit()? {
                 let bits = ilog(u32::from(channels) - 1);
                 for _ in 0..=b.read(8)? {
-                    coupling.push((b.read(bits)? as usize, b.read(bits)? as usize));
+                    let (magnitude, angle) = (b.read(bits)? as usize, b.read(bits)? as usize);
+                    if magnitude == angle || magnitude >= usize::from(channels) || angle >= usize::from(channels) {
+                        return Err(VorbisError::Corrupt("a mapping couples channels that aren't there"));
+                    }
+                    coupling.push((magnitude, angle));
                 }
             }
             if b.read(2)? != 0 {
@@ -704,7 +736,7 @@ impl Decoder {
         if b.bit()? {
             return Err(VorbisError::Corrupt("an audio packet is marked as a header"));
         }
-        let mode = &self.modes[b.read(ilog(self.modes.len() as u32 - 1))? as usize];
+        let mode = self.modes.get(b.read(ilog(self.modes.len() as u32 - 1))? as usize).ok_or(VorbisError::Corrupt("a packet names a mode that isn't there"))?;
         let n = self.block_sizes[usize::from(mode.long)];
         let (previous_long, next_long) = if mode.long { (b.bit()?, b.bit()?) } else { (false, false) };
         let mapping = &self.mappings[mode.mapping];
@@ -842,23 +874,6 @@ mod tests {
     #[test]
     fn crafted_codebooks_are_errors() {
         assert_eq!(lookup1_values(10, 0), 0, "no dimensions: no endless search");
-        // Writes bits little-end first, as Vorbis reads them
-        fn bits(fields: &[(u64, u32)]) -> Vec<u8> {
-            let mut out = Vec::new();
-            let mut at = 0usize;
-            for &(value, n) in fields {
-                for i in 0..n {
-                    if at / 8 >= out.len() {
-                        out.push(0);
-                    }
-                    if value >> i & 1 == 1 {
-                        out[at / 8] |= 1 << (at % 8);
-                    }
-                    at += 1;
-                }
-            }
-            out
-        }
         // Sync, dimensions, entries, unordered and not sparse, one length of 1 each, then lookup `kind`
         let book = |dimensions: u64, entries: u64, kind: u64| {
             let mut fields = vec![(0x56_4342, 24), (dimensions, 16), (entries, 24), (0, 1), (0, 1)];
@@ -866,12 +881,145 @@ mod tests {
             fields.extend([(kind, 4), (0, 32), (0, 32), (0, 4), (0, 1)]);
             bits(&fields)
         };
-        assert!(Codebook::read(&mut Bits::new(&book(0, 4, 1))).is_err(), "no dimensions");
-        assert!(Codebook::read(&mut Bits::new(&book(65535, 70_000, 2))).is_err(), "terabytes of vectors");
-        assert!(Codebook::read(&mut Bits::new(&book(2, 4, 2))).is_err(), "values past its bits");
+        assert!(Codebook::read(&mut Bits::new(&book(0, 4, 1)), &mut Room::new()).is_err(), "no dimensions");
+        assert!(Codebook::read(&mut Bits::new(&book(65535, 70_000, 2)), &mut Room::new()).is_err(), "terabytes of vectors");
+        assert!(Codebook::read(&mut Bits::new(&book(2, 4, 2)), &mut Room::new()).is_err(), "values past its bits");
     }
 
     use super::*;
+
+    /// Writes bits little-end first, as Vorbis reads them.
+    fn bits(fields: &[(u64, u32)]) -> Vec<u8> {
+        let mut out = Vec::new();
+        let mut at = 0usize;
+        for &(value, n) in fields {
+            for i in 0..n {
+                if at / 8 >= out.len() {
+                    out.push(0);
+                }
+                if value >> i & 1 == 1 {
+                    out[at / 8] |= 1 << (at % 8);
+                }
+                at += 1;
+            }
+        }
+        out
+    }
+
+    /// A codebook whose `entries` codewords are all `length` bits long, given in order (a dozen bytes, however many).
+    fn ordered_book(entries: u64, length: u64) -> Vec<u8> {
+        bits(&[(0x56_4342, 24), (1, 16), (entries, 24), (1, 1), (length - 1, 5), (entries, ilog(entries as u32)), (0, 4)])
+    }
+
+    /// A setup's codebooks can't have more entries together than any real ones: one of 16 million entries in a dozen
+    /// bytes took a second and hundreds of megabytes to read, and a setup may hold 256 of them.
+    #[test]
+    fn codebooks_of_millions_of_entries_are_refused() {
+        assert!(Codebook::read(&mut Bits::new(&ordered_book((1 << 24) - 1, 24)), &mut Room::new()).is_err(), "one, too large");
+        let mut room = Room::new();
+        let book = ordered_book(600_000, 20);
+        assert!(Codebook::read(&mut Bits::new(&book), &mut room).is_ok(), "within what's allowed");
+        assert!(Codebook::read(&mut Bits::new(&book), &mut room).is_err(), "too large with the one before it");
+        // Vectors too: each book's fit, but not together
+        let vectors = bits(&[(0x56_4342, 24), (3000, 16), (1024, 24), (1, 1), (9, 5), (1024, 11), (1, 4), (0, 32), (0, 32), (0, 4), (0, 1), (0, 8)]);
+        let mut room = Room::new();
+        assert!(Codebook::read(&mut Bits::new(&vectors), &mut room).is_ok());
+        assert!(Codebook::read(&mut Bits::new(&vectors), &mut room).is_err(), "more vector values than any real setup's");
+    }
+
+    /// A lookup of type 2 with several dimensions reads without overflowing the divisor type 1 uses.
+    #[test]
+    fn a_wide_lookup_of_type_2_reads() {
+        let mut fields = vec![(0x56_4342, 24), (5, 16), (1500, 24), (0, 1), (0, 1)];
+        fields.extend(std::iter::repeat_n((10, 5), 1500));
+        fields.extend([(2, 4), (0, 32), (0, 32), (0, 4), (0, 1)]);
+        fields.extend(std::iter::repeat_n((1, 1), 7500));
+        let book = Codebook::read(&mut Bits::new(&bits(&fields)), &mut Room::new()).unwrap();
+        assert_eq!(book.vectors.unwrap().len(), 7500);
+    }
+
+    /// An identification header for `channels` (blocks of 64), and a setup header of one codebook, floor, residue and
+    /// mapping (coupling `coupled`'s channels, when given) and `modes` modes.
+    fn headers(channels: u64, coupled: Option<(u64, u64)>, modes: u64) -> (Vec<u8>, Vec<u8>) {
+        let mut identification = b"\x01vorbis".to_vec();
+        identification.extend(bits(&[(0, 32), (channels, 8), (44_100, 32), (0, 32), (0, 32), (0, 32), (6, 4), (6, 4), (1, 8)]));
+        // One codebook of two entries (a bit each), with no vectors; no time transforms
+        let mut fields = vec![(0, 8), (0x56_4342, 24), (1, 16), (2, 24), (0, 1), (0, 1), (0, 5), (0, 5), (0, 4), (0, 6), (0, 16)];
+        // One floor (type 1, no partitions), one residue (type 0, covering nothing)
+        fields.extend([(0, 6), (1, 16), (0, 5), (0, 2), (0, 4)]);
+        fields.extend([(0, 6), (0, 16), (0, 24), (0, 24), (0, 24), (0, 6), (0, 8), (0, 3), (0, 1)]);
+        // One mapping of one submap
+        fields.extend([(0, 6), (0, 16), (0, 1)]);
+        match coupled {
+            Some((magnitude, angle)) => {
+                let width = ilog(channels as u32 - 1);
+                fields.extend([(1, 1), (0, 8), (magnitude, width), (angle, width)]);
+            }
+            None => fields.push((0, 1)),
+        }
+        fields.extend([(0, 2), (0, 8), (0, 8), (0, 8)]);
+        fields.push((modes - 1, 6));
+        fields.extend(std::iter::repeat_n([(0, 1), (0, 16), (0, 16), (0, 8)], modes as usize).flatten());
+        fields.push((1, 1));
+        let mut setup = b"\x05vorbis".to_vec();
+        setup.extend(bits(&fields));
+        (identification, setup)
+    }
+
+    /// A mapping that couples a channel the stream doesn't have (three channels' numbers are two bits, which also say
+    /// a fourth), or a channel with itself, is refused with the setup: its first packet panicked.
+    #[test]
+    fn a_mapping_coupling_channels_that_arent_there_is_refused() {
+        let (identification, setup) = headers(3, Some((0, 1)), 1);
+        let mut decoder = Decoder::new(&identification, &setup).unwrap_or_else(|e| panic!("{e}"));
+        assert!(decoder.packet(&[0]).is_ok(), "a setup that's right decodes");
+        for coupled in [(3, 0), (0, 3), (1, 1)] {
+            let (identification, setup) = headers(3, Some(coupled), 1);
+            assert!(matches!(Decoder::new(&identification, &setup), Err(VorbisError::Corrupt(_))), "{coupled:?}");
+        }
+    }
+
+    /// A packet naming a mode the setup doesn't have (three modes' numbers are two bits, which also say a fourth) is
+    /// damaged, not a panic.
+    #[test]
+    fn a_packet_naming_a_mode_that_isnt_there_is_damaged() {
+        let (identification, setup) = headers(1, None, 3);
+        let mut decoder = Decoder::new(&identification, &setup).unwrap_or_else(|e| panic!("{e}"));
+        assert!(decoder.packet(&[0b100]).is_ok(), "the third mode");
+        assert!(matches!(decoder.packet(&[0b110]), Err(VorbisError::Corrupt(_))), "a fourth");
+    }
+
+    /// A floor's points far outside its range (a crafted stream's) are kept to it, rather than overflowing the lines
+    /// drawn between them.
+    #[test]
+    fn a_floors_points_are_kept_within_its_range() {
+        let floor = Floor {
+            partition_classes: Vec::new(),
+            class_dimensions: Vec::new(),
+            class_subclasses: Vec::new(),
+            class_masterbooks: Vec::new(),
+            subclass_books: Vec::new(),
+            multiplier: 1,
+            xs: vec![0, 32_768, 16_384, 8_192],
+            sorted: vec![0, 3, 2, 1],
+            neighbors: vec![(0, 0), (0, 0), (0, 1), (0, 2)],
+        };
+        let curve = floor.curve(&[0, 0, 1 << 23, 5], 64);
+        assert_eq!(curve.len(), 64);
+        assert!(curve.iter().all(|v| v.is_finite() && *v <= 1.0));
+    }
+
+    /// A packet that ends inside its residue is whole: what was read of it stands.
+    #[test]
+    fn a_packet_ending_inside_its_residue_keeps_what_was_read() {
+        // A classification book and a book of one vector, (1, 2), each read with a bit
+        let books = [Codebook { dimensions: 1, tree: Vec::new(), single: Some(0), vectors: None }, Codebook { dimensions: 2, tree: Vec::new(), single: Some(0), vectors: Some(vec![1.0, 2.0]) }];
+        let residue = Residue { kind: 1, begin: 0, end: 16, partition_size: 4, classifications: 1, classbook: 0, books: vec![[1, -1, -1, -1, -1, -1, -1, -1]] };
+        // Four partitions of three bits each, from a packet of eight bits: two whole, and half of the third
+        let mut vectors = vec![vec![0.0f32; 16]];
+        assert_eq!(residue.decode(&mut Bits::new(&[0]), &books, &mut vectors, &[false], 16), Ok(()));
+        assert_eq!(vectors[0], [1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]);
+    }
 
     #[test]
     fn bits_are_read_least_significant_first() {

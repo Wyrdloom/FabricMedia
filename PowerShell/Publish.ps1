@@ -82,7 +82,8 @@ $root = Split-Path $PSScriptRoot -Parent
 function Invoke-Check([string]$Name, [scriptblock]$Command) {
     Write-Host "== $Name" -ForegroundColor Cyan
     if ($DryRun) { return }
-    Push-Location $root
+    # (As it is: a folder named with [ ] is never read as a wildcard)
+    Push-Location -LiteralPath $root
     try {
         $global:LASTEXITCODE = 0
         # (Its errors are read with its output, as text: a program's stderr run in a script block was written to the
@@ -175,7 +176,7 @@ function Get-CodeChanges {
             if ($status -match 'R') { $files += $fields[$i] }
         }
     }
-    $files = @($files | Where-Object { $_ -notmatch '^(\.taskproxy|PowerShell|e2e)/' -and $_ -notmatch '\.md$' -and $_ -ne 'Cargo.lock' })
+    $files = @($files | Where-Object { $_ -notmatch '^(\.taskproxy|PowerShell|tests/powershell|e2e)/' -and $_ -notmatch '\.md$' -and $_ -ne 'Cargo.lock' })
     if (-not $files.Count) { return @() }
     # Files a crate leaves out of itself, and manifests changed only in their versions
     $crates = @(Get-WorkspaceCrates | Sort-Object { $_.Folder.Length } -Descending)
@@ -252,6 +253,10 @@ if (-not $SkipTests) {
     # The unit tests need nothing outside the repository (no FFmpeg, Media Foundation or VideoToolbox, no sound
     # device): the end-to-end tests' crate is left out of them. Both ways: each part is a feature, and fabric_media
     # builds differently with some of them off.
+    # The scripts' own tests (tests/powershell, with Pester), on this computer only
+    if (Test-Path -LiteralPath (Join-Path $root 'tests/powershell')) {
+        Invoke-Check "Run the scripts' tests" { & (Join-Path $root 'PowerShell/TestScripts.ps1') }
+    }
     Invoke-Check "Run Fabric Media's unit tests with its default features" { cargo test --workspace --exclude fabric_media_e2e }
     Invoke-Check "Run Fabric Media's unit tests with every feature" { cargo test --workspace --exclude fabric_media_e2e --all-features }
     # Then the same checks against the real thing, on this computer only (never in CI): the computer's own H.264,

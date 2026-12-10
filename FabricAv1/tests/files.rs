@@ -310,6 +310,27 @@ fn a_configuration_record_sets_up_the_decoder() {
     assert_eq!(plain.decode(units[0].data).unwrap(), pictures);
 }
 
+/// A frame header that only shows a decoded frame again is three bytes: a unit of them gives a picture each up
+/// to as many as a unit can show, and is refused past that, rather than giving a picture for every three bytes.
+#[test]
+fn a_unit_showing_frames_without_end_is_refused() {
+    let dir = format!("{}/tests/fixtures", env!("CARGO_MANIFEST_DIR"));
+    let file = std::fs::read(format!("{dir}/intra.ivf")).unwrap();
+    let (_, units) = fabric_av1::ivf::read(&file).unwrap();
+    let mut decoder = Decoder::new();
+    assert_eq!(decoder.decode(units[0].data).unwrap().len(), 1);
+    // A frame header OBU (with its size, one byte): show_existing_frame, slot 0
+    let again = [0x1a, 0x01, 0x80];
+    assert_eq!(decoder.decode(&again.repeat(8)).unwrap().len(), 8);
+    assert_eq!(
+        decoder.decode(&again.repeat(9)),
+        Err(fabric_av1::Av1Error::Corrupt(
+            "a temporal unit shows more frames than it can"
+        ))
+    );
+    assert_eq!(decoder.decode(&again).unwrap().len(), 1);
+}
+
 #[test]
 fn units_cut_short_give_errors_not_panics() {
     let dir = format!("{}/tests/fixtures", env!("CARGO_MANIFEST_DIR"));

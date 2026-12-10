@@ -168,11 +168,9 @@ pub fn read_video_in(bytes: &[u8], codecs: &Codecs) -> Result<Video, String> {
         let scale = f64::from(track.timescale.max(1));
         // (Shown from where its edit list starts: B-frames' offset, which ffmpeg and others write there)
         let start = track.start as f64;
-        let mut frames = Vec::with_capacity(track.samples.len());
-        for s in &track.samples {
-            let data = fabric_mp4::sample_data(bytes, s).ok_or("A video frame is cut off.")?.to_vec();
-            frames.push(VideoFrame { time: (s.time as f64 + f64::from(s.composition) - start) / scale, key: s.sync, data });
-        }
+        // (Each frame's own bytes: a table placing them all on the same bytes is refused, not copied out)
+        let data = fabric_mp4::samples_data(bytes, track).ok_or("A video frame is cut off.")?;
+        let frames: Vec<VideoFrame> = track.samples.iter().zip(data).map(|(s, data)| VideoFrame { time: (s.time as f64 + f64::from(s.composition) - start) / scale, key: s.sync, data: data.to_vec() }).collect();
         let config = [b"av1C", b"avcC", b"hvcC"].iter().find_map(|kind| track.config_of(kind)).map(<[u8]>::to_vec).unwrap_or_default();
         let duration = match track.shown {
             Some(shown) => shown as f64 / f64::from(movie.timescale.max(1)),
@@ -515,6 +513,14 @@ mod tests {
                 assert!(straight_through(&other) == expected, "{container}: its pictures");
             }
         }
+    }
+
+    /// An MP4 whose sample table places every frame on the same bytes is damaged, not 200 copies of them.
+    #[test]
+    fn an_mp4_whose_frames_share_their_bytes_is_damaged() {
+        let file = crate::crafted::mp4_of_samples_sharing_bytes(b"vide", b"vp09");
+        assert_eq!(fabric_mp4::read(&file).unwrap().tracks[0].samples.len(), 200);
+        assert_eq!(read_video(&file).unwrap_err(), "A video frame is cut off.");
     }
 
     #[test]

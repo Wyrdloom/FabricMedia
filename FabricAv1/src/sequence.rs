@@ -202,7 +202,10 @@ impl SequenceHeader {
 
     /// Refuses a frame size beyond what this decoder makes, or what the stream's level allows.
     pub fn check_size(&self, width: u32, height: u32) -> Result<(), Av1Error> {
-        if width > MAX_DIMENSION || height > MAX_DIMENSION {
+        if width > MAX_DIMENSION
+            || height > MAX_DIMENSION
+            || u64::from(width) * u64::from(height) > crate::MOST_PIXELS as u64
+        {
             return Err(Av1Error::TooLarge { width, height });
         }
         if let Some((samples, max_w, max_h)) = level_limits(self.level_idx)
@@ -357,6 +360,15 @@ mod tests {
                 height: 64
             })
         );
+        // A level that sets no limits (31) still can't ask for more pixels than this decoder makes
+        assert_eq!(
+            SequenceHeader::parse(&still_header(16384, 8192, 31)),
+            Err(Av1Error::TooLarge {
+                width: 16384,
+                height: 8192
+            })
+        );
+        assert!(SequenceHeader::parse(&still_header(8192, 8192, 31)).is_ok());
         // Level 2.0 allows 2048 across at most
         assert!(SequenceHeader::parse(&still_header(4000, 16, 0)).is_err());
         assert!(SequenceHeader::parse(&still_header(640, 200, 0)).is_ok());

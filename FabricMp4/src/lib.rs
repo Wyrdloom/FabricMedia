@@ -202,11 +202,20 @@ impl<'a> Read<'a> {
     }
 }
 
-/// Reads an MP4 or QuickTime file's tracks.
 /// The most samples a track may have: far past any real file's (ten hours of 48 kHz AAC is 1.7 M), and a crafted one
 /// can't ask for more.
 pub const MOST_SAMPLES: usize = 1 << 24;
 
+/// Takes the file's bytes that `count` samples of `size` each need from `room` (what's left of the file's length for
+/// samples whose sizes no table lists one by one): such samples can't be more than the file holds, each at least a
+/// byte, or a few bytes of table made hundreds of megabytes of samples, in every track.
+fn take_room(room: &mut u64, count: usize, size: u32) -> Result<()> {
+    let needed = (count as u64).saturating_mul(u64::from(size.max(1)));
+    *room = room.checked_sub(needed).ok_or(Mp4Error::Corrupt("a track has more samples than the file holds"))?;
+    Ok(())
+}
+
+/// Reads an MP4 or QuickTime file's tracks.
 pub fn read(data: &[u8]) -> Result<Movie> {
     let top = atoms(data).map_err(|_| Mp4Error::NotMp4)?;
     let known: [&[u8; 4]; 10] = [b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot", b"uuid", b"styp", b"sidx"];
@@ -225,8 +234,9 @@ pub fn read(data: &[u8]) -> Result<Movie> {
         duration = if v == 1 { r.u64()? } else { u64::from(r.u32()?) };
     }
     let mut tracks = Vec::new();
+    let mut room = data.len() as u64;
     for trak in atoms(moov)?.into_iter().filter(|a| &a.kind == b"trak") {
-        if let Some(track) = read_track(trak.body)? {
+        if let Some(track) = read_track(trak.body, &mut room)? {
             tracks.push(track);
         }
     }
@@ -236,7 +246,7 @@ pub fn read(data: &[u8]) -> Result<Movie> {
         None => Vec::new(),
     };
     for moof in top.iter().filter(|a| &a.kind == b"moof") {
-        fragment(moof, &defaults, &mut tracks)?;
+        fragment(moof, &defaults, &mut tracks, &mut room)?;
     }
     for track in &mut tracks {
         let end = track.samples.last().map_or(0, |s| s.time.saturating_add(u64::from(s.duration)));
@@ -271,7 +281,7 @@ fn flags_sync(flags: u32) -> bool {
 
 /// One movie fragment (`moof`, starting at `moof.at` in the file): each track fragment's runs of samples added to
 /// its track, after those it has.
-fn fragment(moof: &Atom<'_>, defaults: &[Defaults], tracks: &mut [Track]) -> Result<()> {
+fn fragment(moof: &Atom<'_>, defaults: &[Defaults], tracks: &mut [Track], room: &mut u64) -> Result<()> {
     let moof_at = moof.at as u64;
     // (Where the last track fragment's data ended: the next one's starts there, unless it says otherwise)
     let mut data_end = moof_at;
@@ -318,9 +328,13 @@ fn fragment(moof: &Atom<'_>, defaults: &[Defaults], tracks: &mut [Track]) -> Res
                 next = base.checked_add_signed(offset).ok_or(Mp4Error::Corrupt("a run's data is before its file"))?;
             }
             let first_flags = if rf & 0x04 != 0 { Some(r.u32()?) } else { None };
-            // (A run with no per-sample fields takes no room, so its count is checked against the most a track has)
+            // (A run with no per-sample fields takes no room, so its count is checked against the most a track has,
+            // and against the file's length)
             if count > MOST_SAMPLES.saturating_sub(track.samples.len()) {
                 return Err(Mp4Error::Corrupt("a fragment has more samples than a track can"));
+            }
+            if per == 0 {
+                take_room(room, count, d.size)?;
             }
             track.samples.reserve(count);
             for i in 0..count {
@@ -364,7 +378,7 @@ fn edit(elst: &[u8]) -> Result<(u64, Option<u64>)> {
 }
 
 /// One `trak`, or `None` when it has no media.
-fn read_track(trak: &[u8]) -> Result<Option<Track>> {
+fn read_track(trak: &[u8], room: &mut u64) -> Result<Option<Track>> {
     let mut id = 0;
     if let Some(tkhd) = child(trak, b"tkhd")? {
         let mut r = Read::new(tkhd);
@@ -400,7 +414,7 @@ fn read_track(trak: &[u8]) -> Result<Option<Track>> {
     if let Some(stsd) = child(stbl, b"stsd")? {
         read_entry(&mut track, stsd)?;
     }
-    track.samples = samples(stbl)?;
+    track.samples = samples(stbl, room)?;
     Ok(Some(track))
 }
 
@@ -456,23 +470,24 @@ fn read_entry(track: &mut Track, stsd: &[u8]) -> Result<()> {
 /// The codec configuration among a sample entry's boxes (QuickTime keeps `esds` inside a `wave`).
 fn config(children: &[u8]) -> Result<Option<([u8; 4], Vec<u8>)>> {
     const CONFIGS: [&[u8; 4]; 9] = [b"dfLa", b"esds", b"dOps", b"avcC", b"hvcC", b"vpcC", b"av1C", b"alac", b"dac3"];
+    let among = |boxes: &[Atom<'_>]| boxes.iter().find(|a| CONFIGS.contains(&&a.kind)).map(|a| (a.kind, a.body.to_vec()));
     // (A sample entry may end with padding that isn't a box)
     let Ok(found) = atoms(children) else { return Ok(None) };
-    for a in &found {
-        if CONFIGS.contains(&&a.kind) {
-            return Ok(Some((a.kind, a.body.to_vec())));
-        }
+    if let Some(config) = among(&found) {
+        return Ok(Some(config));
     }
+    // (A `wave`'s own boxes only: one `wave` inside another, a hundred thousand deep, used up the stack)
     for a in found.iter().filter(|a| &a.kind == b"wave") {
-        if let Some(found) = config(a.body)? {
-            return Ok(Some(found));
+        if let Some(config) = atoms(a.body).ok().and_then(|inner| among(&inner)) {
+            return Ok(Some(config));
         }
     }
     Ok(None)
 }
 
-/// Every sample of a track, from its sample tables.
-fn samples(stbl: &[u8]) -> Result<Vec<Sample>> {
+/// Every sample of a track, from its sample tables; `room` is what's left of the file's length for samples whose
+/// sizes aren't listed one by one.
+fn samples(stbl: &[u8], room: &mut u64) -> Result<Vec<Sample>> {
     // Sizes: one for every sample, or each its own
     let sizes: Vec<u32> = if let Some(stsz) = child(stbl, b"stsz")? {
         let mut r = Read::new(stsz);
@@ -483,6 +498,7 @@ fn samples(stbl: &[u8]) -> Result<Vec<Sample>> {
             if n > MOST_SAMPLES {
                 return Err(Mp4Error::Corrupt("the sample count is out of reach"));
             }
+            take_room(room, n, fixed)?;
             vec![fixed; n]
         } else {
             let n = r.count(4)?;
@@ -661,14 +677,30 @@ pub fn sample_data<'a>(data: &'a [u8], sample: &Sample) -> Option<&'a [u8]> {
     data.get(start..start.checked_add(sample.size as usize)?)
 }
 
+/// Every sample's bytes of `track` in `data` (the whole file), in order, when they're all there and are no more
+/// together than the file is long: a real file's samples each have their own bytes, and a crafted one, its table
+/// placing thousands of samples on the same megabyte, is refused rather than copied out as gigabytes.
+pub fn samples_data<'a>(data: &'a [u8], track: &Track) -> Option<Vec<&'a [u8]>> {
+    let mut left = data.len();
+    track
+        .samples
+        .iter()
+        .map(|s| {
+            let bytes = sample_data(data, s)?;
+            left = left.checked_sub(bytes.len())?;
+            Some(bytes)
+        })
+        .collect()
+}
+
 /// A FLAC track (its `dfLa`: a full box of FLAC's metadata blocks, then a FLAC frame per sample) as a native FLAC
 /// stream, for `fabric_flac` to decode.
 pub fn flac_stream(data: &[u8], track: &Track) -> Option<Vec<u8>> {
     let dfla = track.config_of(b"dfLa")?;
     let mut out = b"fLaC".to_vec();
     out.extend_from_slice(dfla.get(4..)?);
-    for s in &track.samples {
-        out.extend_from_slice(sample_data(data, s)?);
+    for s in samples_data(data, track)? {
+        out.extend_from_slice(s);
     }
     Some(out)
 }
@@ -694,6 +726,71 @@ mod tests {
         values.iter().flat_map(|v| v.to_be_bytes()).collect()
     }
 
+    /// A sample table's samples, in a file long enough for any.
+    fn samples_of(stbl: &[u8]) -> Result<Vec<Sample>> {
+        samples(stbl, &mut { u64::MAX })
+    }
+
+    /// A file of one video track (id 1) with empty tables, then `rest` (movie fragments).
+    fn fragmented(mvex: &[u8], rest: &[u8]) -> Vec<u8> {
+        let stbl = [full(b"stsd", 0, &words(&[0])), full(b"stsz", 0, &words(&[0, 0])), full(b"stco", 0, &words(&[0]))].concat();
+        let minf = atom(b"minf", &atom(b"stbl", &stbl));
+        let mdia = [full(b"mdhd", 0, &words(&[0, 0, 1000, 0, 0])), full(b"hdlr", 0, &[0, 0, 0, 0, b'v', b'i', b'd', b'e']), minf].concat();
+        let trak = [full(b"tkhd", 0, &words(&[0, 0, 1])), atom(b"mdia", &mdia)].concat();
+        let moov = atom(b"moov", &[full(b"mvhd", 0, &words(&[0, 0, 1000, 0])), atom(b"trak", &trak), mvex.to_vec()].concat());
+        [atom(b"ftyp", b"isom"), moov, rest.to_vec()].concat()
+    }
+
+    /// Samples all of one size, a million of them in one chunk of a file a thousand bytes long, are refused: they
+    /// can't be there, and a few bytes of table in each of many tracks made gigabytes of them. Every track's count
+    /// against the same file.
+    #[test]
+    fn more_samples_of_one_size_than_the_file_holds_are_refused() {
+        let table = |count: u32| [full(b"stsz", 0, &words(&[1, count])), full(b"stco", 0, &words(&[1, 0])), full(b"stsc", 0, &words(&[1, 1, u32::MAX, 1]))].concat();
+        assert!(matches!(samples(&table(1 << 20), &mut 1000), Err(Mp4Error::Corrupt(_))));
+        let mut room = 1500;
+        assert_eq!(samples(&table(1000), &mut room).map(|s| s.len()), Ok(1000), "as many as the file has bytes");
+        assert!(samples(&table(1000), &mut room).is_err(), "a second track's, with the first's, are more than it has");
+    }
+
+    /// A fragment's run of a million samples with nothing said of each (no sizes, no times), in a file of a few
+    /// hundred bytes, is refused.
+    #[test]
+    fn a_fragments_run_of_more_samples_than_the_file_holds_is_refused() {
+        let run = |count: u32| {
+            let traf = [atom(b"tfhd", &[vec![0, 2, 0, 0], words(&[1])].concat()), atom(b"trun", &[vec![0, 0, 0, 0], words(&[count])].concat())].concat();
+            atom(b"moof", &atom(b"traf", &traf))
+        };
+        assert_eq!(read(&fragmented(&[], &run(100))).map(|m| m.tracks[0].samples.len()), Ok(100));
+        assert!(matches!(read(&fragmented(&[], &run(1 << 20))), Err(Mp4Error::Corrupt(_))));
+    }
+
+    /// A `wave` inside a `wave`, a hundred thousand deep, is looked into one deep and no further (it used up the
+    /// stack, which ends the program).
+    #[test]
+    fn boxes_nested_without_end_in_a_sample_entry_are_not_followed() {
+        let depth = 100_000u32;
+        let nested: Vec<u8> = (0..depth).flat_map(|level| [((depth - level) * 8).to_be_bytes(), *b"wave"].concat()).collect();
+        assert_eq!(config(&nested), Ok(None));
+        // (QuickTime's one `wave` is still read)
+        let esds = atom(b"esds", &[1, 2, 3]);
+        assert_eq!(config(&atom(b"wave", &esds)), Ok(Some((*b"esds", vec![1, 2, 3]))));
+    }
+
+    /// A table placing a thousand samples on the same thousand bytes is refused when their bytes are asked for
+    /// together, rather than copied out a thousand times over.
+    #[test]
+    fn samples_sharing_the_same_bytes_are_refused() {
+        let data = vec![7u8; 1100];
+        let sample = |offset: u64, size: u32| Sample { offset, size, time: 0, duration: 0, composition: 0, sync: true };
+        let mut track = Track { id: 1, kind: Kind::Audio, codec: *b"fLaC", config: Some((*b"dfLa", vec![0; 8])), timescale: 1, duration: 0, start: 0, shown: None, sample_rate: 0.0, channels: 0, width: 0, height: 0, samples: (0..11).map(|i| sample(i * 100, 100)).collect() };
+        assert_eq!(samples_data(&data, &track).map(|s| s.len()), Some(11), "each its own bytes");
+        assert_eq!(flac_stream(&data, &track).map(|s| s.len()), Some(4 + 4 + 1100));
+        track.samples = (0..1000).map(|_| sample(0, 1000)).collect();
+        assert_eq!(samples_data(&data, &track), None);
+        assert_eq!(flac_stream(&data, &track), None);
+    }
+
     #[test]
     fn sample_tables_give_each_samples_place_time_and_sync() {
         // Five samples in two chunks (3, then 2), lengths 10/10/10/20/20, the 1st and 4th sync, the 2nd shown late
@@ -706,7 +803,7 @@ mod tests {
             full(b"stss", 0, &words(&[2, 1, 4])),
         ]
         .concat();
-        let s = samples(&stbl).unwrap();
+        let s = samples_of(&stbl).unwrap();
         assert_eq!(s.iter().map(|s| (s.offset, s.size)).collect::<Vec<_>>(), [(100, 1), (101, 2), (103, 3), (500, 4), (504, 5)]);
         assert_eq!(s.iter().map(|s| (s.time, s.duration)).collect::<Vec<_>>(), [(0, 10), (10, 10), (20, 10), (30, 20), (50, 20)]);
         assert_eq!(s.iter().map(|s| s.composition).collect::<Vec<_>>(), [0, 7, 0, -1, 0]);
@@ -746,7 +843,7 @@ mod tests {
         let stco = full(b"stco", 0, &[words(&[n]), (0..n).flat_map(|i| (i * 10).to_be_bytes()).collect()].concat());
         let stsc = full(b"stsc", 0, &[words(&[n]), (0..n).flat_map(|i| [(i + 1).to_be_bytes(), 1u32.to_be_bytes(), 1u32.to_be_bytes()].concat()).collect()].concat());
         let stbl = [full(b"stsz", 0, &words(&[1, n])), stco, stsc].concat();
-        let s = samples(&stbl).unwrap();
+        let s = samples_of(&stbl).unwrap();
         assert_eq!(s.len(), n as usize);
         assert_eq!((s[0].offset, s[n as usize - 1].offset), (0, u64::from(n - 1) * 10), "each chunk's one sample");
     }
@@ -810,7 +907,7 @@ mod tests {
         assert_eq!(read(&atom(b"ftyp", b"isom\0\0\0\0")), Err(Mp4Error::NoMovie));
         // A table claiming more entries than it holds
         let stbl = [full(b"stsz", 0, &words(&[0, 1_000_000])), full(b"stco", 0, &words(&[0]))].concat();
-        assert!(matches!(samples(&stbl), Err(Mp4Error::Corrupt(_))));
+        assert!(matches!(samples_of(&stbl), Err(Mp4Error::Corrupt(_))));
         // A box claiming to be longer than its file
         let mut moov = atom(b"ftyp", b"isom");
         moov.extend(atom(b"moov", &atom(b"trak", &[])));

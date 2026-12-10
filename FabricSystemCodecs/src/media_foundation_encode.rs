@@ -31,19 +31,56 @@ fn div_round(n: i128, d: i128) -> i128 {
     if n >= 0 { (n + d / 2) / d } else { -((-n + d / 2) / d) }
 }
 
+/// `n` as an `i64`: the nearest it holds, for a time or frame too far off to be one.
+fn nearest(n: i128) -> i64 {
+    n.clamp(i128::from(i64::MIN), i128::from(i64::MAX)) as i64
+}
+
 /// Frame `pts`'s time in 100 ns units, at `fps_num` / `fps_den` frames a second.
 fn frame_time(pts: i64, fps_num: u32, fps_den: u32) -> i64 {
-    div_round(i128::from(pts) * UNITS * i128::from(fps_den), i128::from(fps_num.max(1))) as i64
+    nearest(div_round(i128::from(pts) * UNITS * i128::from(fps_den), i128::from(fps_num.max(1))))
+}
+
+/// Frame `pts`'s time and how long it's shown (100 ns units): until the frame after it.
+fn frame_span(pts: i64, fps_num: u32, fps_den: u32) -> (i64, i64) {
+    let time = frame_time(pts, fps_num, fps_den);
+    (time, frame_time(pts.saturating_add(1), fps_num, fps_den).saturating_sub(time))
 }
 
 /// The frame shown at `time` (100 ns units): the nearest.
 fn frame_at(time: i64, fps_num: u32, fps_den: u32) -> i64 {
-    div_round(i128::from(time) * i128::from(fps_num), UNITS * i128::from(fps_den.max(1))) as i64
+    nearest(div_round(i128::from(time) * i128::from(fps_num), UNITS * i128::from(fps_den.max(1))))
+}
+
+/// The frame an encoded sample is of: the one its time says, or the one after the last when it has no time.
+fn frame_of(time: Option<i64>, last: i64, fps_num: u32, fps_den: u32) -> i64 {
+    time.map_or(last.saturating_add(1), |time| frame_at(time, fps_num, fps_den))
 }
 
 /// The time of the sound's `frame`th sample a channel, in 100 ns units, at `rate` samples a second.
 fn sound_time(frame: usize, rate: u32) -> i64 {
-    div_round(frame as i128 * UNITS, i128::from(rate.max(1))) as i64
+    nearest(div_round(frame as i128 * UNITS, i128::from(rate.max(1))))
+}
+
+/// How often an encoder may say its output's type changed with no frame between, before it's an error.
+const MOST_CHANGES: u32 = 8;
+
+/// An encoder's output changes in a row, counted so one that says so time after time is refused rather than asked
+/// for ever.
+#[derive(Default)]
+struct Changes(u32);
+
+impl Changes {
+    /// Its output changed again: an error once that's too often with no frame between.
+    fn changed(&mut self) -> Result<(), CodecError> {
+        self.0 += 1;
+        if self.0 > MOST_CHANGES { Err(CodecError::Decode(String::from("The encoder kept changing its output without giving a frame."))) } else { Ok(()) }
+    }
+
+    /// It gave a frame.
+    fn frame(&mut self) {
+        self.0 = 0;
+    }
 }
 
 /// Samples a channel before the sound's own, from the encoder's first frame's time (100 ns units): what's before
@@ -113,7 +150,7 @@ fn refused(what: &str, hr: i32) -> CodecError {
 
 #[cfg(windows)]
 mod mf {
-    use super::{Variant, aac_byte_rate, audio_specific_config, frame_at, frame_time, pair, pcm16, priming, refused, sound_time};
+    use super::{Changes, Variant, aac_byte_rate, audio_specific_config, frame_of, frame_span, pair, pcm16, priming, refused, sound_time};
     use crate::encode::{AudioSettings, EncodedSound, Packer, VideoSettings};
     use crate::media_foundation::{
         ActivateVtbl, AttributesVtbl, BufferVtbl, CLSCTX_INPROC_SERVER, CodecApiVtbl, Com, EventGeneratorVtbl, FORMAT_AAC, FORMAT_H264, FORMAT_NV12, Guid, HResult, IID_MF_TRANSFORM, MEDIA_TYPE_AUDIO, MEDIA_TYPE_VIDEO, MF_E_NOTACCEPTING,
@@ -397,6 +434,9 @@ mod mf {
             let mut t = Com::null();
             // SAFETY: the MFT gives its output type, released with `t`.
             check("Reading the encoder's output", unsafe { (self.vtbl().get_output_current_type)(self.com.0, self.output, &mut t.0) })?;
+            if t.0.is_null() {
+                return Err(CodecError::Decode(String::from("Windows' encoder said it gave its output's type, and gave none.")));
+            }
             Ok(t)
         }
 
@@ -405,6 +445,9 @@ mod mf {
             let mut t = Com::null();
             // SAFETY: the MFT gives its first output type, released with `t`.
             check("Reading the encoder's changed output", unsafe { (self.vtbl().get_output_available_type)(self.com.0, self.output, 0, &mut t.0) })?;
+            if t.0.is_null() {
+                return Err(CodecError::Decode(String::from("Windows' encoder said its output changed, and offered none.")));
+            }
             check("Setting the encoder's changed output", self.set_output(&t))
         }
 
@@ -434,7 +477,11 @@ mod mf {
                 MF_E_TRANSFORM_STREAM_CHANGE => Ok(Output::Changed),
                 _ => {
                     check("Encoding", hr)?;
-                    Ok(Output::Sample(if provides { theirs } else { given }))
+                    let sample = if provides { theirs } else { given };
+                    if sample.0.is_null() {
+                        return Err(CodecError::Decode(String::from("Windows' encoder said it gave a frame, and gave none.")));
+                    }
+                    Ok(Output::Sample(sample))
                 }
             }
         }
@@ -523,6 +570,9 @@ mod mf {
             let activate = &video.activate.0;
             // SAFETY: the activation gives its IMFTransform, released with the encoder.
             check("Starting the GPU's encoder", unsafe { (activate.vtbl::<ActivateVtbl>().activate_object)(activate.0, &IID_MF_TRANSFORM, &mut video.mft.com.0) })?;
+            if video.mft.com.0.is_null() {
+                return Err(CodecError::Setup(format!("{} gave no encoder.", video.name)));
+            }
             video.configure()?;
             Ok(video)
         }
@@ -663,9 +713,8 @@ mod mf {
 
         pub fn encode(&mut self, nv12: &[u8], pts: i64, out: &mut Packer) -> Result<(), CodecError> {
             self.give_header(out);
-            let (num, den) = (self.settings.fps_num, self.settings.fps_den);
-            let time = frame_time(pts, num, den);
-            let sample = filled_sample(nv12, time, frame_time(pts + 1, num, den) - time)?;
+            let (time, duration) = frame_span(pts, self.settings.fps_num, self.settings.fps_den);
+            let sample = filled_sample(nv12, time, duration)?;
             if self.events.0.is_null() {
                 // Synchronous: given the picture (what it has ready taken first, while it's full), then asked for all
                 // it has ready
@@ -746,11 +795,15 @@ mod mf {
 
         /// Takes everything the synchronous encoder has ready.
         fn take_ready(&mut self, out: &mut Packer) -> Result<(), CodecError> {
+            let mut changes = Changes::default();
             loop {
                 match self.take_one(out)? {
-                    Output::Sample(_) => {}
+                    Output::Sample(_) => changes.frame(),
                     Output::NeedMore => return Ok(()),
-                    Output::Changed => self.changed(out)?,
+                    Output::Changed => {
+                        changes.changed()?;
+                        self.changed(out)?;
+                    }
                 }
             }
         }
@@ -761,7 +814,7 @@ mod mf {
             let taken = self.mft.output(self.settings.frame_bytes() as u32)?;
             if let Output::Sample(sample) = &taken {
                 let (time, bytes) = sample_contents(sample)?;
-                let pts = time.map_or(self.last_pts + 1, |time| frame_at(time, self.settings.fps_num, self.settings.fps_den));
+                let pts = frame_of(time, self.last_pts, self.settings.fps_num, self.settings.fps_den);
                 self.last_pts = pts;
                 if !self.header_given {
                     // (Some encoders give the type's parameter sets only once the first frame is out)
@@ -848,9 +901,11 @@ mod mf {
         let mut packets = Vec::new();
         let mut first_time = None;
         let mut take = |mft: &Mft| -> Result<(), CodecError> {
+            let mut changes = Changes::default();
             loop {
                 match mft.output(8192)? {
                     Output::Sample(sample) => {
+                        changes.frame();
                         let (time, bytes) = sample_contents(&sample)?;
                         if packets.is_empty() {
                             first_time = time;
@@ -858,7 +913,10 @@ mod mf {
                         packets.push(bytes);
                     }
                     Output::NeedMore => return Ok(()),
-                    Output::Changed => mft.renegotiate()?,
+                    Output::Changed => {
+                        changes.changed()?;
+                        mft.renegotiate()?;
+                    }
                 }
             }
         };
@@ -913,6 +971,39 @@ mod tests {
         // (A time a little off still gives the nearest frame)
         assert_eq!(frame_at(166_667 + 40_000, 60, 1), 1);
         assert_eq!(frame_at(166_667 + 90_000, 60, 1), 2);
+    }
+
+    /// A frame's time and how long it's shown; frames and times too far off to be counted stop at the furthest
+    /// there is rather than wrapping round or panicking, and a sample with no time is the frame after the last.
+    #[test]
+    fn times_too_far_off_stop_at_the_furthest() {
+        assert_eq!(frame_span(3, 60_000, 1001), (500_500, 166_833));
+        assert_eq!(frame_span(i64::MAX, 60, 1), (i64::MAX, 0));
+        assert_eq!(frame_span(i64::MIN, 60, 1).0, i64::MIN);
+        assert_eq!(frame_time(i64::MAX / 2, 1, u32::MAX), i64::MAX);
+        assert_eq!(frame_at(i64::MAX, u32::MAX, 1), i64::MAX);
+        assert_eq!(frame_at(i64::MIN, u32::MAX, 1), i64::MIN);
+        assert_eq!(sound_time(usize::MAX, 1), i64::MAX);
+        assert_eq!(frame_of(Some(500_500), 7, 60_000, 1001), 3);
+        assert_eq!(frame_of(None, 7, 60, 1), 8);
+        assert_eq!(frame_of(None, i64::MAX, 60, 1), i64::MAX);
+    }
+
+    /// An encoder may say its output changed a few times in a row, and again after each frame; one that says so
+    /// time after time with no frame between is an error, not asked for ever.
+    #[test]
+    fn an_encoder_changing_its_output_for_ever_is_refused() {
+        let mut changes = Changes::default();
+        for _ in 0..3 {
+            for _ in 0..MOST_CHANGES {
+                assert_eq!(changes.changed(), Ok(()));
+            }
+            changes.frame();
+        }
+        for _ in 0..MOST_CHANGES {
+            assert_eq!(changes.changed(), Ok(()));
+        }
+        assert!(matches!(changes.changed(), Err(CodecError::Decode(why)) if why.contains("kept changing")));
     }
 
     /// Sound's samples go to 100 ns units; priming is read from a first frame timed before zero, else there's none.

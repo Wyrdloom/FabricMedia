@@ -52,6 +52,9 @@ use probs::{Counts, FrameModes, Probs};
 /// which would ask for many gigabytes before a single block was read.
 pub const MOST_PIXELS: usize = 8192 * 8192;
 
+/// The most frames a packet may hold: as many as a superframe's index can list.
+const MOST_FRAMES: usize = 8;
+
 /// Why a frame couldn't be decoded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Vp9Error {
@@ -123,9 +126,18 @@ impl Decoder {
     /// or damaged pictures, never a panic; after an error, decoding goes on from the next packet as well as it can.
     pub fn decode(&mut self, packet: &[u8]) -> Result<Vec<Picture>, Vp9Error> {
         let mut out = Vec::new();
+        let mut frames = 0;
         for frame in superframe::split(packet) {
             let mut data = frame;
             while !data.is_empty() {
+                // (A frame that only shows another again is a byte long, so without this a packet of them would
+                // give a picture for each of its bytes)
+                frames += 1;
+                if frames > MOST_FRAMES {
+                    return Err(Vp9Error::Corrupt(
+                        "a packet holds more frames than a superframe can",
+                    ));
+                }
                 let (picture, used) = self.decode_frame(data)?;
                 out.extend(picture);
                 data = &data[used.min(data.len())..];
@@ -382,6 +394,22 @@ mod tests {
         // And shown again from slot 3 by a one-byte frame
         let again = dec.decode(&[0b1000_1011]).unwrap();
         assert_eq!(again, pics);
+    }
+
+    #[test]
+    fn a_packet_of_more_frames_than_a_superframe_holds_is_refused() {
+        let mut dec = Decoder::new();
+        assert_eq!(dec.decode(&tiny_key_frame()).unwrap().len(), 1);
+        // Slot 3 shown again by each byte: eight are as many as a superframe lists, a ninth is one too many
+        assert_eq!(dec.decode(&[0b1000_1011; 8]).unwrap().len(), 8);
+        assert_eq!(
+            dec.decode(&[0b1000_1011; 9]),
+            Err(Vp9Error::Corrupt(
+                "a packet holds more frames than a superframe can"
+            ))
+        );
+        // And the decoder still decodes what comes next
+        assert_eq!(dec.decode(&[0b1000_1011]).unwrap().len(), 1);
     }
 
     #[test]

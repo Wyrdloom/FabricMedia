@@ -147,16 +147,25 @@ fn crc8(data: &[u8]) -> u8 {
     crc
 }
 
-/// CRC-16 with the polynomial FLAC's frames use (x^16 + x^15 + x^2 + 1).
+/// CRC-16 with the polynomial FLAC's frames use (x^16 + x^15 + x^2 + 1), a byte at a time from a table: every byte
+/// of every frame goes through it.
 fn crc16(data: &[u8]) -> u16 {
-    let mut crc = 0u16;
-    for &b in data {
-        crc ^= u16::from(b) << 8;
-        for _ in 0..8 {
-            crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x8005 } else { crc << 1 };
+    const TABLE: [u16; 256] = {
+        let mut table = [0u16; 256];
+        let mut byte = 0;
+        while byte < 256 {
+            let mut crc = (byte as u16) << 8;
+            let mut bit = 0;
+            while bit < 8 {
+                crc = if crc & 0x8000 != 0 { (crc << 1) ^ 0x8005 } else { crc << 1 };
+                bit += 1;
+            }
+            table[byte] = crc;
+            byte += 1;
         }
-    }
-    crc
+        table
+    };
+    data.iter().fold(0u16, |crc, &b| (crc << 8) ^ TABLE[usize::from((crc >> 8) as u8 ^ b)])
 }
 
 /// Reads a FLAC stream's information, then its frames one at a time.
@@ -285,6 +294,11 @@ impl<'a> Reader<'a> {
         let crc = b.read_u32(8)? as u8;
         if crc8(&data[..header_len]) != crc {
             return Err(FlacError::Corrupt("a frame header's CRC doesn't match"));
+        }
+        // (Its samples are given one of each of the stream's channels in turn: a frame of fewer or more would put
+        // every sample after it in the wrong channel)
+        if channels != usize::from(self.info.channels) {
+            return Err(FlacError::Corrupt("a frame doesn't have the stream's channels"));
         }
         let mut decoded: Vec<Vec<i64>> = Vec::with_capacity(channels);
         for channel in 0..channels {
@@ -478,6 +492,17 @@ mod tests {
     }
 
     use super::*;
+
+    /// A frame of two channels in a stream that says it has one is damage: its samples would be given as one
+    /// channel's, twice as long.
+    #[test]
+    fn a_frame_with_other_channels_than_the_stream_is_damaged() {
+        let mut data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/stereo16_lpc.flac")).unwrap();
+        assert_eq!(decode(&data).map(|a| a.channels), Ok(2));
+        // STREAMINFO's channels, less one: three bits of byte 20 (after the rate's last four)
+        data[20] &= 0xF1;
+        assert_eq!(decode(&data).map(|a| a.channels), Err(FlacError::Corrupt("a frame doesn't have the stream's channels")));
+    }
 
     /// A damaged stream's residuals and coefficients can be anything: predicting from them wraps rather than panics
     /// (a FLAC track in a damaged Matroska file crashed the app that previewed it).

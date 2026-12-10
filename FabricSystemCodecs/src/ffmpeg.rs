@@ -36,8 +36,12 @@ const MAJORS: std::ops::RangeInclusive<c_uint> = 58..=63;
 
 const MEDIA_VIDEO: c_int = 0;
 const MEDIA_AUDIO: c_int = 1;
-/// AVERROR(EAGAIN) on Linux, and AVERROR_EOF (-MKTAG('E','O','F',' ')).
-const EAGAIN: c_int = -11;
+/// AVERROR(EAGAIN), which is the system's own number for it (35 on the BSDs, 11 on Linux and the other Unixes), and
+/// AVERROR_EOF (-MKTAG('E','O','F',' ')).
+#[cfg(any(target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly"))]
+pub(crate) const EAGAIN: c_int = -35;
+#[cfg(not(any(target_os = "freebsd", target_os = "openbsd", target_os = "netbsd", target_os = "dragonfly")))]
+pub(crate) const EAGAIN: c_int = -11;
 const EOF: c_int = -0x2046_4F45;
 /// The zeros FFmpeg's readers may read past the end of a packet's or setup's data.
 const PADDING: usize = 64;

@@ -1718,3 +1718,403 @@ mod tests {
         );
     }
 }
+
+#[cfg(test)]
+mod fuzz_tmp {
+    use crate::cdfs::Cdfs;
+    use crate::consts::*;
+    use crate::frame::{FrameBuf, FrameState, LrUnit};
+    use crate::frame_header::{FrameHeader, default_gm_params};
+    use crate::refs::{RefSlot, SavedFrame};
+    use crate::sequence::SequenceHeader;
+    use crate::tile::{TileBounds, TileDecoder};
+    use std::sync::Arc;
+
+    struct Rng(u64);
+    impl Rng {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+        fn flag(&mut self) -> bool {
+            self.next() >> 20 & 1 == 1
+        }
+        fn range(&mut self, lo: i64, hi: i64) -> i64 {
+            lo + (self.next() % ((hi - lo + 1) as u64)) as i64
+        }
+    }
+
+    fn dim(r: &mut Rng) -> u32 {
+        const D: [u32; 16] = [1, 2, 3, 7, 8, 9, 15, 16, 17, 33, 63, 64, 65, 100, 129, 200];
+        if r.below(3) == 0 {
+            1 + r.below(260) as u32
+        } else {
+            D[r.below(16) as usize]
+        }
+    }
+
+    pub fn run(seed: u64) -> String {
+        let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        for _ in 0..8 {
+            r.next();
+        }
+        let mut seq = SequenceHeader::default();
+        seq.color.bit_depth = [8, 10, 12][r.below(3) as usize];
+        let fmt = r.below(4);
+        seq.color.mono_chrome = fmt == 3;
+        seq.color.subsampling_x = fmt != 0;
+        seq.color.subsampling_y = fmt >= 2;
+        seq.use_128x128_superblock = r.flag();
+        seq.enable_filter_intra = r.flag();
+        seq.enable_intra_edge_filter = r.flag();
+        seq.enable_interintra_compound = r.flag();
+        seq.enable_masked_compound = r.flag();
+        seq.enable_warped_motion = r.flag();
+        seq.enable_dual_filter = r.flag();
+        seq.enable_order_hint = r.flag();
+        seq.order_hint_bits = if seq.enable_order_hint { 1 + r.below(8) as u32 } else { 0 };
+        seq.enable_jnt_comp = seq.enable_order_hint && r.flag();
+        seq.enable_ref_frame_mvs = seq.enable_order_hint && r.flag();
+        seq.enable_superres = r.flag();
+        seq.enable_cdef = r.flag();
+        seq.enable_restoration = r.flag();
+        let bd = seq.color.bit_depth;
+        let pmax = (1u64 << bd) - 1;
+        let (sx, sy) = (usize::from(seq.color.subsampling_x), usize::from(seq.color.subsampling_y));
+        let num_planes = seq.color.num_planes();
+        let sb = if seq.use_128x128_superblock { 128 } else { 64 };
+
+        let mut h = FrameHeader::default();
+        h.gm_params = default_gm_params();
+        h.prev_gm_params = default_gm_params();
+        h.upscaled_width = dim(&mut r);
+        h.frame_height = dim(&mut r);
+        h.frame_width = h.upscaled_width;
+        if seq.enable_superres && r.below(3) == 0 {
+            h.use_superres = true;
+            h.superres_denom = 9 + r.below(8) as u32;
+            h.frame_width = (h.upscaled_width * 8 + h.superres_denom / 2) / h.superres_denom;
+        } else {
+            h.superres_denom = 8;
+        }
+        h.mi_cols = 2 * ((h.frame_width as usize + 7) >> 3);
+        h.mi_rows = 2 * ((h.frame_height as usize + 7) >> 3);
+        h.frame_is_intra = r.below(3) == 0;
+        h.allow_screen_content_tools = r.flag();
+        h.allow_intrabc = h.frame_is_intra && h.allow_screen_content_tools && !h.use_superres && r.flag();
+        h.force_integer_mv = h.frame_is_intra || (h.allow_screen_content_tools && r.flag());
+        h.allow_high_precision_mv = !h.force_integer_mv && r.flag();
+        h.interpolation_filter = r.below(5) as u8;
+        h.is_motion_mode_switchable = r.flag();
+        h.disable_cdf_update = r.below(4) == 0;
+        h.order_hint = if seq.enable_order_hint { r.below(1 << seq.order_hint_bits) as u32 } else { 0 };
+
+        // References
+        let mut refs: [RefSlot; 8] = std::array::from_fn(|_| RefSlot::default());
+        if !h.frame_is_intra {
+            for slot in refs.iter_mut() {
+                let (rw, rh) = if r.flag() {
+                    (h.upscaled_width, h.frame_height)
+                } else {
+                    let lo_w = h.frame_width.div_ceil(16).max(1);
+                    let lo_h = h.frame_height.div_ceil(16).max(1);
+                    (
+                        r.range(i64::from(lo_w), i64::from(2 * h.frame_width)) as u32,
+                        r.range(i64::from(lo_h), i64::from(2 * h.frame_height)) as u32,
+                    )
+                };
+                let mut buf = FrameBuf::new(rw as usize, rh as usize, sb, num_planes, sx, sy, bd);
+                let style = r.below(3);
+                for p in buf.planes.iter_mut() {
+                    for v in p.data.iter_mut() {
+                        *v = match style {
+                            0 => (r.next() % (pmax + 1)) as u16,
+                            1 => pmax as u16,
+                            _ => 0,
+                        };
+                    }
+                }
+                let mi_cols = 2 * ((rw as usize + 7) >> 3);
+                let mi_rows = 2 * ((rh as usize + 7) >> 3);
+                let n = mi_cols * mi_rows;
+                slot.valid = true;
+                slot.upscaled_width = rw;
+                slot.frame_height = rh;
+                slot.mi_cols = mi_cols;
+                slot.mi_rows = mi_rows;
+                slot.frame_type = r.below(4) as u8;
+                slot.bit_depth = bd;
+                slot.subsampling = (seq.color.subsampling_x, seq.color.subsampling_y);
+                slot.order_hint = if seq.enable_order_hint { r.below(1 << seq.order_hint_bits) as u32 } else { 0 };
+                for o in slot.saved_order_hints.iter_mut() {
+                    *o = if seq.enable_order_hint { r.below(1 << seq.order_hint_bits) as u32 } else { 0 };
+                }
+                slot.frame = Some(Arc::new(SavedFrame {
+                    buf,
+                    mf_ref_frames: (0..n).map(|_| r.range(-1, 7) as i8).collect(),
+                    mf_mvs: (0..n).map(|_| [r.range(-4095, 4095) as i32, r.range(-4095, 4095) as i32]).collect(),
+                    segment_ids: (0..n).map(|_| r.below(8) as u8).collect(),
+                    cdfs: Cdfs::new(0),
+                }));
+            }
+            for i in 0..7 {
+                h.ref_frame_idx[i] = r.below(8) as usize;
+                let hint = refs[h.ref_frame_idx[i]].order_hint;
+                h.order_hints[i + 1] = hint;
+                h.ref_frame_sign_bias[i + 1] =
+                    seq.enable_order_hint && FrameHeader::relative_dist(&seq, hint, h.order_hint) > 0;
+            }
+            h.use_ref_frame_mvs = seq.enable_ref_frame_mvs && r.flag();
+            h.reference_select = r.flag();
+            if h.reference_select && r.flag() {
+                h.skip_mode_present = true;
+                let a = r.range(1, 6) as i8;
+                h.skip_mode_frame = [a, r.range(i64::from(a) + 1, 7) as i8];
+            }
+            h.allow_warped_motion = seq.enable_warped_motion && r.flag();
+            for i in 1..8 {
+                let t = r.below(6).min(3) as u8;
+                h.gm_type[i] = t;
+                if t >= ROTZOOM {
+                    h.gm_params[i][2] = (1 << 16) + r.range(-8192, 8192) as i32;
+                    h.gm_params[i][3] = r.range(-8192, 8192) as i32;
+                    if t == AFFINE {
+                        h.gm_params[i][4] = r.range(-8192, 8192) as i32;
+                        h.gm_params[i][5] = (1 << 16) + r.range(-8192, 8192) as i32;
+                    } else {
+                        h.gm_params[i][4] = -h.gm_params[i][3];
+                        h.gm_params[i][5] = h.gm_params[i][2];
+                    }
+                }
+                if t >= TRANSLATION {
+                    let lim = if r.flag() { 1 << 22 } else { 1 << 12 };
+                    h.gm_params[i][0] = r.range(-lim, lim) as i32;
+                    h.gm_params[i][1] = r.range(-lim, lim) as i32;
+                }
+            }
+        }
+        // Quantizer and segments
+        h.base_q_idx = if r.below(4) == 0 { 0 } else { r.range(1, 255) as i32 };
+        if r.below(3) != 0 {
+            h.delta_q_y_dc = if r.flag() { 0 } else { r.range(-64, 63) as i32 };
+            h.delta_q_u_dc = if r.flag() { 0 } else { r.range(-64, 63) as i32 };
+            h.delta_q_u_ac = if r.flag() { 0 } else { r.range(-64, 63) as i32 };
+            h.delta_q_v_dc = if r.flag() { 0 } else { r.range(-64, 63) as i32 };
+            h.delta_q_v_ac = if r.flag() { 0 } else { r.range(-64, 63) as i32 };
+        }
+        h.using_qmatrix = r.flag();
+        h.segmentation_enabled = r.flag();
+        if h.segmentation_enabled {
+            h.segmentation_update_map = h.frame_is_intra || r.flag();
+            h.segmentation_temporal_update = !h.frame_is_intra && h.segmentation_update_map && r.flag();
+            for s in 0..8 {
+                for f in 0..8 {
+                    if r.below(5) == 0 {
+                        h.seg.enabled[s][f] = true;
+                        h.seg.data[s][f] = match f {
+                            0 => r.range(-255, 255) as i32,
+                            1..=4 => r.range(-63, 63) as i32,
+                            5 => r.range(0, 7) as i32,
+                            _ => 0,
+                        };
+                        h.last_active_seg_id = s as u8;
+                        if f >= SEG_LVL_REF_FRAME {
+                            h.seg_id_pre_skip = true;
+                        }
+                    }
+                }
+            }
+        }
+        let no_deltas = h.delta_q_y_dc == 0
+            && h.delta_q_u_dc == 0
+            && h.delta_q_u_ac == 0
+            && h.delta_q_v_dc == 0
+            && h.delta_q_v_ac == 0;
+        h.coded_lossless = true;
+        for s in 0..8 {
+            let q = h.qindex(true, s, 0);
+            h.lossless_array[s] = q == 0 && no_deltas;
+            if !h.lossless_array[s] {
+                h.coded_lossless = false;
+            }
+            for p in 0..3 {
+                h.seg_qm_level[p][s] = r.below(16) as u8;
+            }
+        }
+        h.all_lossless = h.coded_lossless && !h.use_superres;
+        h.delta_q_present = h.base_q_idx > 0 && r.flag();
+        h.delta_q_res = r.below(4) as u32;
+        h.delta_lf_present = h.delta_q_present && !h.allow_intrabc && r.flag();
+        h.delta_lf_res = r.below(4) as u32;
+        h.delta_lf_multi = h.delta_lf_present && r.flag();
+        h.tx_mode = if h.coded_lossless {
+            ONLY_4X4
+        } else if r.flag() {
+            TX_MODE_SELECT
+        } else {
+            TX_MODE_LARGEST
+        };
+        h.reduced_tx_set = r.flag();
+        if !h.coded_lossless && !h.allow_intrabc {
+            h.loop_filter_level = [
+                r.range(0, 63) as i32,
+                r.range(0, 63) as i32,
+                r.range(0, 63) as i32,
+                r.range(0, 63) as i32,
+            ];
+            h.loop_filter_sharpness = r.range(0, 7) as i32;
+            h.loop_filter_delta_enabled = r.flag();
+            for d in h.loop_filter_ref_deltas.iter_mut() {
+                *d = r.range(-64, 63) as i32;
+            }
+            for d in h.loop_filter_mode_deltas.iter_mut() {
+                *d = r.range(-64, 63) as i32;
+            }
+            h.cdef_damping = r.range(3, 6) as i32;
+            h.cdef_bits = r.below(4) as u32;
+            for i in 0..8 {
+                h.cdef_y_pri_strength[i] = r.range(0, 15) as i32;
+                h.cdef_y_sec_strength[i] = [0, 1, 2, 4][r.below(4) as usize];
+                h.cdef_uv_pri_strength[i] = r.range(0, 15) as i32;
+                h.cdef_uv_sec_strength[i] = [0, 1, 2, 4][r.below(4) as usize];
+            }
+        }
+        if !h.all_lossless && !h.allow_intrabc && seq.enable_restoration {
+            let size = 64usize << r.below(3);
+            let uv_shift = usize::from(sx == 1 && sy == 1 && r.flag());
+            for p in 0..num_planes {
+                h.frame_restoration_type[p] = r.below(4) as u8;
+                h.loop_restoration_size[p] = if p == 0 { size } else { size >> uv_shift };
+                if h.frame_restoration_type[p] != 0 {
+                    h.uses_lr = true;
+                }
+            }
+        }
+        let cur = FrameBuf::new(h.frame_width as usize, h.frame_height as usize, sb, num_planes, sx, sy, bd);
+        let mut st = FrameState::new(cur, h.mi_rows, h.mi_cols, sb / 4);
+        for plane in 0..num_planes {
+            if h.frame_restoration_type[plane] != RESTORE_NONE {
+                let (px, py) = if plane > 0 { (sx as u32, sy as u32) } else { (0, 0) };
+                let unit = h.loop_restoration_size[plane];
+                st.lr_rows[plane] =
+                    crate::restoration::count_units(unit, round2(h.frame_height as i32, py) as usize);
+                st.lr_cols[plane] =
+                    crate::restoration::count_units(unit, round2(h.upscaled_width as i32, px) as usize);
+                st.lr[plane] = vec![LrUnit::default(); st.lr_rows[plane] * st.lr_cols[plane]];
+            }
+        }
+        for v in st.prev_segment_ids.iter_mut() {
+            *v = r.below(8) as u8;
+        }
+        if h.use_ref_frame_mvs {
+            crate::motion_field::estimate(&mut st, &h, &seq, &refs);
+        }
+        let desc = format!(
+            "seed {seed}: {}x{} (up {}) bd {bd} fmt {fmt} sb {sb} intra {} ibc {} lossless {} txmode {} seg {}",
+            h.frame_width, h.frame_height, h.upscaled_width, h.frame_is_intra, h.allow_intrabc,
+            h.coded_lossless, h.tx_mode, h.segmentation_enabled
+        );
+        // Tiles
+        let sb4 = sb / 4;
+        let mut col_starts = vec![0usize];
+        let mut row_starts = vec![0usize];
+        let mut c = sb4 * (1 + r.below(2) as usize);
+        while c < h.mi_cols {
+            col_starts.push(c);
+            c += sb4 * (1 + r.below(3) as usize);
+        }
+        col_starts.push(h.mi_cols);
+        let mut rr = sb4 * (1 + r.below(2) as usize);
+        while rr < h.mi_rows {
+            row_starts.push(rr);
+            rr += sb4 * (1 + r.below(3) as usize);
+        }
+        row_starts.push(h.mi_rows);
+        let cdfs = Cdfs::new(h.base_q_idx);
+        let mut ok = true;
+        let style = r.below(8);
+        'tiles: for tr in 0..row_starts.len() - 1 {
+            for tc in 0..col_starts.len() - 1 {
+                let bounds = TileBounds {
+                    row_start: row_starts[tr],
+                    row_end: row_starts[tr + 1],
+                    col_start: col_starts[tc],
+                    col_end: col_starts[tc + 1],
+                };
+                let area = (bounds.row_end - bounds.row_start) * (bounds.col_end - bounds.col_start) * 16;
+                let len = if r.below(10) == 0 { r.below(64) as usize } else { area * 4 + 4096 };
+                let mut run_left = 0u64;
+                let mut run_v = 0u8;
+                let data: Vec<u8> = (0..len)
+                    .map(|_| match style {
+                        0 => 0,
+                        1 => 0xff,
+                        2 | 3 => {
+                            if run_left == 0 {
+                                run_left = 1 + r.below(40);
+                                run_v = [0u8, 0xff, 0x55, 0x80][r.below(4) as usize] ^ (r.next() as u8 & if r.flag() { 0xff } else { 0 });
+                            }
+                            run_left -= 1;
+                            run_v
+                        }
+                        _ => r.next() as u8,
+                    })
+                    .collect();
+                let mut cdf = cdfs.clone();
+                let res = TileDecoder::new(&seq, &h, &mut st, &refs, &data, &mut cdf, bounds).decode_tile();
+                if res.is_err() {
+                    ok = false;
+                    break 'tiles;
+                }
+            }
+        }
+        if !ok {
+            return format!("{desc} -> err");
+        }
+        if h.loop_filter_level[0] != 0 || h.loop_filter_level[1] != 0 {
+            crate::loop_filter::filter_frame(&mut st, &h, &seq);
+        }
+        let cdef = crate::cdef::cdef_frame(&st, &h, &seq);
+        if h.use_superres || h.uses_lr {
+            let up_cur = if h.use_superres { crate::superres::upscale(&st.cur, &h, sb) } else { st.cur.clone() };
+            let up_cdef = match &cdef {
+                Some(c) if h.use_superres => crate::superres::upscale(c, &h, sb),
+                Some(c) => c.clone(),
+                None => up_cur.clone(),
+            };
+            let mut lr = up_cdef.clone();
+            crate::restoration::restore_frame(&st, &h, &up_cdef, &up_cur, &mut lr);
+            assert!(lr.planes.iter().all(|p| p.data.iter().all(|&v| u64::from(v) <= pmax)), "lr sample range");
+        }
+        assert!(st.cur.planes.iter().all(|p| p.data.iter().all(|&v| u64::from(v) <= pmax)), "sample range");
+        let _ = crate::motion_field::store(&st, &h, &seq, &refs);
+        format!("{desc} -> ok")
+    }
+
+    #[test]
+    fn fuzz_tmp_many() {
+        let start: u64 = std::env::var("FZ_START").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
+        let count: u64 = std::env::var("FZ_COUNT").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
+        let mut bad = Vec::new();
+        let (mut oks, mut errs) = (0, 0);
+        for seed in start..start + count {
+            match std::panic::catch_unwind(|| run(seed)) {
+                Ok(d) => {
+                    if d.ends_with("ok") { oks += 1 } else { errs += 1 }
+                    if std::env::var("FZ_V").is_ok() { eprintln!("{d}"); }
+                }
+                Err(_) => {
+                    eprintln!("PANIC at seed {seed}");
+                    bad.push(seed);
+                }
+            }
+        }
+        eprintln!("ok {oks} err {errs} panics {bad:?}");
+        assert!(bad.is_empty());
+    }
+}

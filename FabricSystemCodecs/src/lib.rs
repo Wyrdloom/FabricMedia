@@ -12,6 +12,9 @@
 //! frame was given, in the order they're shown (Windows and Linux) or decoded (macOS), so a player places each by its
 //! tag. AAC's packets are given with its AudioSpecificConfig ([`aac::adts`] makes one for an ADTS stream), and
 //! decoded to interleaved `f32` samples.
+//!
+//! H.264 and AAC-LC are encoded by the computer's own encoders too ([`VideoEncoder`], [`encode_aac`]: see
+//! [`encode`]): Media Foundation's on Windows, VideoToolbox and AudioToolbox on macOS, and libavcodec's elsewhere.
 
 pub mod aac;
 pub mod encode;

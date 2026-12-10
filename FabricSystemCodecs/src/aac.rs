@@ -116,10 +116,11 @@ pub fn adts(data: &[u8]) -> Option<(Vec<u8>, Vec<&[u8]>)> {
 
 /// An MPEG-4 ES descriptor around an AudioSpecificConfig, as MP4's `esds` holds one and Apple's AAC decoder takes
 /// it for a magic cookie (as FFmpeg's AudioToolbox decoder gives it): an ES descriptor (tag 3), its decoder config
-/// (tag 4: AAC, an audio stream), the config itself (tag 5), and an SL config (tag 6), each length in four bytes.
+/// (tag 4: AAC, an audio stream), the config itself (tag 5), and an SL config (tag 6), each length in four bytes
+/// (seven bits a byte, the most significant first, every byte but the last marked as going on).
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 pub(crate) fn es_descriptor(config: &[u8]) -> Vec<u8> {
-    let length = |n: usize| [0x80, 0x80, 0x80, (n & 0x7F) as u8];
+    let length = |n: usize| [0x80 | ((n >> 21) & 0x7F) as u8, 0x80 | ((n >> 14) & 0x7F) as u8, 0x80 | ((n >> 7) & 0x7F) as u8, (n & 0x7F) as u8];
     let mut specific = vec![5];
     specific.extend(length(config.len()));
     specific.extend_from_slice(config);
@@ -210,6 +211,14 @@ mod tests {
         assert_eq!(cookie.len(), 5 + 34);
         assert_eq!(cookie[8..14], [4, 0x80, 0x80, 0x80, 20, 0x40]);
         assert!(cookie.ends_with(&[5, 0x80, 0x80, 0x80, 2, 0x12, 0x10, 6, 0x80, 0x80, 0x80, 1, 2]));
+        // A config too long for one byte's seven bits (one with a program config element and its comment, say):
+        // each length still says what follows it, to the descriptor's end
+        let long = es_descriptor(&[0x12; 200]);
+        let said = |at: usize| long[at + 1..at + 5].iter().fold(0usize, |n, &b| (n << 7) | usize::from(b & 0x7F));
+        assert_eq!((long[0], said(0)), (3, long.len() - 5));
+        assert_eq!((long[8], said(8)), (4, 13 + 5 + 200));
+        assert_eq!((long[26], said(26)), (5, 200));
+        assert!(long[1..4].iter().all(|b| b & 0x80 != 0) && long[4] & 0x80 == 0);
         let user_data = heaac_user_data(&[0x12, 0x10]);
         assert_eq!((user_data.len(), &user_data[..4], &user_data[12..]), (14, &[0, 0, 0xFE, 0][..], &[0x12, 0x10][..]));
     }

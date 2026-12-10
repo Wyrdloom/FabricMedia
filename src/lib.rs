@@ -167,10 +167,7 @@ pub fn decode_audio_in(bytes: &[u8], codecs: &Codecs) -> Result<Audio, String> {
         #[cfg(feature = "opus")]
         if let Some(dops) = track.config_of(b"dOps") {
             let head = opus_head_of_dops(dops).ok_or("The Opus track's setup is damaged.")?;
-            let mut frames = Vec::new();
-            for s in &track.samples {
-                frames.push(fabric_mp4::sample_data(bytes, s).ok_or("An Opus packet is cut off.")?);
-            }
+            let frames = fabric_mp4::samples_data(bytes, track).ok_or("An Opus packet is cut off.")?;
             // (The track's length, in 48 kHz samples, counts the pre-skip as a granule position does)
             let end = (track.timescale == 48_000 && track.duration > 0).then_some(track.duration);
             return opus_audio(&head, &frames, end);
@@ -179,17 +176,15 @@ pub fn decode_audio_in(bytes: &[u8], codecs: &Codecs) -> Result<Audio, String> {
         {
             let mpeg = &track.codec == b".mp3" || track.config_of(b"esds").and_then(fabric_mp4::es_descriptor).is_some_and(|es| matches!(es.object_type, 0x69 | 0x6B));
             if mpeg {
-                let mut frames = Vec::new();
-                for s in &track.samples {
-                    frames.extend_from_slice(fabric_mp4::sample_data(bytes, s).ok_or("An MP3 frame is cut off.")?);
-                }
+                // (Each sample's own bytes: a table placing them all on the same bytes is refused, not copied out)
+                let frames = fabric_mp4::samples_data(bytes, track).ok_or("An MP3 frame is cut off.")?.concat();
                 return mp3(&frames);
             }
         }
         // AAC (MPEG-4's, and MPEG-2's three profiles), its delay and padding left off as its edit list says
         #[cfg(feature = "system-codecs")]
         if let Some(es) = track.config_of(b"esds").and_then(fabric_mp4::es_descriptor).filter(|es| matches!(es.object_type, 0x40 | 0x66..=0x68)) {
-            let frames = track.samples.iter().map(|s| fabric_mp4::sample_data(bytes, s).ok_or("An AAC frame is cut off.")).collect::<Result<Vec<_>, _>>()?;
+            let frames = fabric_mp4::samples_data(bytes, track).ok_or("An AAC frame is cut off.")?;
             let mut audio = aac(codecs, &es.specific, &frames)?;
             let start = track.start as f64 / f64::from(track.timescale.max(1));
             let length = track.shown.map(|shown| shown as f64 / f64::from(movie.timescale.max(1)));
@@ -245,8 +240,8 @@ pub fn decode_audio_in(bytes: &[u8], codecs: &Codecs) -> Result<Audio, String> {
         // sound Matroska holds)
         #[allow(unreachable_code)]
         let mut audio = audio;
-        let drop = file.end_padding(track.number, f64::from(audio.sample_rate)) * usize::from(audio.channels);
-        audio.samples.truncate(audio.samples.len().saturating_sub(drop));
+        let padding = file.end_padding(track.number, f64::from(audio.sample_rate));
+        drop_from_end(&mut audio, padding);
         return Ok(audio);
     }
     #[cfg(feature = "mp3")]
@@ -256,6 +251,13 @@ pub fn decode_audio_in(bytes: &[u8], codecs: &Codecs) -> Result<Audio, String> {
     // (A build with no sound formats turned on reads nothing of it, and one without `system-codecs` asks none)
     let _ = (bytes, codecs);
     Err(String::from("This sound file's format can't be played."))
+}
+
+/// Leaves off the last `frames` frames of sound (all of it, when it has no more).
+#[cfg(feature = "matroska")]
+fn drop_from_end(audio: &mut Audio, frames: usize) {
+    let drop = frames.saturating_mul(usize::from(audio.channels));
+    audio.samples.truncate(audio.samples.len().saturating_sub(drop));
 }
 
 #[cfg(feature = "opus")]
@@ -441,9 +443,57 @@ pub(crate) mod stand_in {
     }
 }
 
+/// Crafted files, for the tests.
+#[cfg(all(test, feature = "mp4"))]
+pub(crate) mod crafted {
+    fn atom(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+        [&((body.len() + 8) as u32).to_be_bytes()[..], kind, body].concat()
+    }
+
+    fn words(values: &[u32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_be_bytes()).collect()
+    }
+
+    /// An MP4 file of one track (`handler`: `soun` or `vide`; `entry`: its sample entry's type), whose sample table
+    /// places 200 samples of 1,000 bytes each on the file's first 1,000 bytes.
+    pub fn mp4_of_samples_sharing_bytes(handler: &[u8; 4], entry: &[u8; 4]) -> Vec<u8> {
+        let count = 200;
+        // (A sample entry's 8 bytes, then a video's 70 or a sound's 20)
+        let stsd = atom(b"stsd", &[words(&[0, 1]), atom(entry, &[0; 78])].concat());
+        let stsz = atom(b"stsz", &[words(&[0, 0, count]), words(&[1000; 200])].concat());
+        let stco = atom(b"stco", &[words(&[0, count]), words(&[0; 200])].concat());
+        let stsc = atom(b"stsc", &words(&[0, 1, 1, 1, 1]));
+        let minf = atom(b"minf", &atom(b"stbl", &[stsd, stsz, stco, stsc].concat()));
+        let mdia = [atom(b"mdhd", &words(&[0, 0, 0, 1000, 0, 0])), atom(b"hdlr", &[&[0; 8][..], handler].concat()), minf].concat();
+        let trak = [atom(b"tkhd", &words(&[0, 0, 0, 1])), atom(b"mdia", &mdia)].concat();
+        let moov = atom(b"moov", &[atom(b"mvhd", &words(&[0, 0, 0, 1000, 0])), atom(b"trak", &trak)].concat());
+        [atom(b"ftyp", b"isom"), moov].concat()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An MP4 whose sample table places every MP3 frame on the same bytes is damaged, not 200 copies of them to decode.
+    #[test]
+    fn an_mp4_whose_samples_share_their_bytes_is_damaged() {
+        let file = crafted::mp4_of_samples_sharing_bytes(b"soun", b".mp3");
+        assert!(file.len() > 1000);
+        assert_eq!(fabric_mp4::read(&file).unwrap().tracks[0].samples.len(), 200);
+        assert_eq!(decode_audio(&file).unwrap_err(), "An MP3 frame is cut off.");
+    }
+
+    /// Padding to leave off the end, however much a file says there is (a crafted Matroska file's, at a crafted rate:
+    /// more frames than can be counted), leaves off what there is.
+    #[test]
+    fn padding_past_all_the_sound_leaves_none() {
+        let mut audio = Audio { sample_rate: 48_000, channels: 2, samples: vec![0.5; 10] };
+        drop_from_end(&mut audio, 2);
+        assert_eq!(audio.samples.len(), 6);
+        drop_from_end(&mut audio, usize::MAX);
+        assert!(audio.samples.is_empty());
+    }
 
     #[test]
     fn a_file_is_decoded_by_its_format() {

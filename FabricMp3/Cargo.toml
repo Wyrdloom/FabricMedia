@@ -1,6 +1,6 @@
 [package]
 name = "fabric_mp3"
-version = "0.1.1"
+version = "0.1.2"
 license.workspace = true
 edition = "2024"
 description = "Fabric Media's MP3 decoder: MPEG-1, 2 and 2.5 audio, Layers I, II and III, ported from minimp3 to safe Rust."

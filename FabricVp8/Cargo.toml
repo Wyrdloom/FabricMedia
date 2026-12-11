@@ -1,6 +1,6 @@
 [package]
 name = "fabric_vp8"
-version = "0.1.2"
+version = "0.1.3"
 license.workspace = true
 edition = "2024"
 description = "Fabric Media's VP8 decoder (RFC 6386), ported to safe Rust: key and inter frames to YUV 4:2:0 pictures."

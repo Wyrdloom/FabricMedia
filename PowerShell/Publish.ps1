@@ -83,7 +83,9 @@ function Invoke-Check([string]$Name, [scriptblock]$Command) {
     Write-Host "== $Name" -ForegroundColor Cyan
     if ($DryRun) { return }
     # (As it is: a folder named with [ ] is never read as a wildcard)
-    Push-Location -LiteralPath $root
+    # (Back with Set-Location -LiteralPath: Pop-Location reads [ ] in a folder's name as a wildcard, 2026-12-10)
+    $startedIn = (Get-Location).ProviderPath
+    Set-Location -LiteralPath $root
     try {
         $global:LASTEXITCODE = 0
         # (Its errors are read with its output, as text: a program's stderr run in a script block was written to the
@@ -92,7 +94,7 @@ function Invoke-Check([string]$Name, [scriptblock]$Command) {
         if ($LASTEXITCODE) { throw "$Name failed with exit code $LASTEXITCODE." }
     }
     finally {
-        Pop-Location
+        Set-Location -LiteralPath $startedIn
     }
 }
 

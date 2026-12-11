@@ -213,6 +213,8 @@ struct Ctx<'a, 'b> {
     intensity: usize,
     band: usize,
     tf_change: i32,
+    /// Set for a mono decoder: a stereo frame's side is never inverted, since the downmix would cancel it.
+    disable_inv: bool,
 }
 
 /// Decodes one band (or half of one): `x`, and `y` for a stereo pair. Returns its collapse mask.
@@ -346,7 +348,7 @@ fn quant_band(ctx: &mut Ctx, x: &mut [f32], y: Option<&mut [f32]>, n: usize, mut
             itheta = itheta * 16384 / qn;
         } else if stereo {
             if b > 2 << BITRES && ctx.remaining_bits > 2 << BITRES {
-                inv = ctx.dec.bit_logp(2);
+                inv = ctx.dec.bit_logp(2) && !ctx.disable_inv;
             }
             itheta = 0;
         }
@@ -551,7 +553,7 @@ fn finish_mono(x: &mut [f32], n0: usize, n_b: usize, b0: usize, recombine: i32, 
 #[allow(clippy::too_many_arguments)]
 pub fn quant_all_bands(start: usize, end: usize, x_all: &mut [f32], y_all: Option<&mut [f32]>, collapse_masks: &mut [u8], pulses: &[i32],
     short_blocks: bool, spread: i32, mut dual_stereo: bool, intensity: usize, tf_res: &[i32], total_bits: i32, mut balance: i32,
-    dec: &mut RangeDecoder, lm: usize, coded_bands: usize, seed: &mut u32) {
+    dec: &mut RangeDecoder, lm: usize, coded_bands: usize, seed: &mut u32, disable_inv: bool) {
     let m = 1usize << lm;
     let big_b = if short_blocks { m } else { 1 };
     let c = if y_all.is_some() { 2 } else { 1 };
@@ -561,7 +563,7 @@ pub fn quant_all_bands(start: usize, end: usize, x_all: &mut [f32], y_all: Optio
     let mut y_all = y_all;
     let mut lowband_offset = 0usize;
     let mut update_lowband = true;
-    let mut ctx = Ctx { dec, remaining_bits: 0, seed: *seed, spread, intensity, band: 0, tf_change: 0 };
+    let mut ctx = Ctx { dec, remaining_bits: 0, seed: *seed, spread, intensity, band: 0, tf_change: 0, disable_inv };
     for i in start..end {
         let n = m * eb(i + 1) - m * eb(i);
         let tell = ctx.dec.tell_frac();
@@ -726,7 +728,7 @@ mod tests {
             let mut dec = RangeDecoder::new(&bytes);
             let mut seed = 1;
             quant_all_bands(0, NB_EBANDS, &mut x, Some(&mut y), &mut masks, &pulses, lm > 0, 2, false, 10, &tf, (200 * 8) << BITRES, 0,
-                &mut dec, lm, NB_EBANDS, &mut seed);
+                &mut dec, lm, NB_EBANDS, &mut seed, false);
             assert!(x.iter().chain(&y).all(|v| v.is_finite()));
             let e: f32 = x[..m].iter().map(|v| v * v).sum();
             assert!((e - 1.0).abs() < 1e-3, "band 0 at lm {lm}: {e}");

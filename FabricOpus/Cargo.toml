@@ -1,6 +1,6 @@
 [package]
 name = "fabric_opus"
-version = "0.1.2"
+version = "0.1.3"
 license.workspace = true
 edition = "2024"
 description = "Fabric Media's Opus decoder (RFC 6716 with RFC 8251's fixes): SILK, CELT and hybrid, ported to safe Rust."

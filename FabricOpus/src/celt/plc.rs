@@ -248,6 +248,10 @@ impl CeltDecoder {
                 *v = 0.0;
             }
         }
+        // (move the history along a frame, as a decoded frame does, so what comes next follows on from this)
+        for mem in self.decode_mem.iter_mut().take(c) {
+            mem.copy_within(n..DECODE_BUFFER_SIZE, 0);
+        }
         self.inverse_mdcts(&freq, false, n, lm);
     }
 
@@ -394,6 +398,28 @@ mod tests {
         fir(&mut y, &a, &mut [0.0; 3]);
         iir(&mut y, &a, &mut [0.0; 3]);
         assert!(y.iter().zip(&x).all(|(p, q)| (p - q).abs() < 1e-4));
+    }
+
+    #[test]
+    fn noise_concealment_moves_the_history_along_a_frame() {
+        // The frame before a concealed one stays in the history, just before it, for the post-filter and the pitch
+        // search after it to read
+        for lm in 0..4 {
+            let n = 120 << lm;
+            let mut d = CeltDecoder::new(2);
+            for m in d.decode_mem.iter_mut() {
+                for (i, v) in m.iter_mut().enumerate() {
+                    *v = i as f32;
+                }
+            }
+            d.loss_count = 5;
+            let before = d.decode_mem.clone();
+            let mut pcm = vec![0.0f32; 2 * n];
+            d.decode_lost(&mut pcm, n, lm);
+            for (m, b) in d.decode_mem.iter().zip(&before) {
+                assert_eq!(m[..DECODE_BUFFER_SIZE - n], b[n..DECODE_BUFFER_SIZE], "lm {lm}");
+            }
+        }
     }
 
     #[test]

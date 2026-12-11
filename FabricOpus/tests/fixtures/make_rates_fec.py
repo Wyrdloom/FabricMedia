@@ -6,6 +6,8 @@ make.py: python3 make_rates_fec.py
 - `<name>.<rate>.f32`: what libopus's decoder makes of each packet of `<name>.opus` (one of make.py's files) when made
   for `rate` (8, 12, 16 or 24 kHz): 32-bit floats, interleaved, every packet's samples one after another (no pre-skip
   or end trimming, which belong to 48 kHz).
+- `<name>.mono.f32`: the same, at 48 kHz, of a stereo file decoded by a mono decoder (one channel), which mixes it down
+  and so never inverts a band's side.
 - `fec_<name>.opus`: made-up voiced sound (no pauses, so SILK codes an LBRR copy of every frame) encoded by libopus as
   VoIP with in-band FEC on and 20% loss expected, as an Ogg stream, one packet per page.
 - `fec_<name>.lost`: the packets taken as lost (their numbers among the audio packets, one per line): every fifth or
@@ -74,6 +76,16 @@ def rates():
             for p in packets[2:]:
                 out += decode(d, p, ch)
             write_f32(f'{name}.{rate}.f32', out)
+
+
+def mono():
+    """The stereo CELT and hybrid files decoded to one channel."""
+    for name in ['celt_stereo', 'hybrid_stereo']:
+        d = decoder(48000, 1)
+        out = []
+        for p in ogg_packets(f'{name}.opus')[2:]:
+            out += decode(d, p, 1)
+        write_f32(f'{name}.mono.f32', out)
 
 
 def voiced(t, rate, pitch=140):
@@ -232,6 +244,7 @@ def fec(name, channels, rate, frame_ms, bitrate, mode, out_rate):
 
 if __name__ == '__main__':
     rates()
+    mono()
     # SILK wideband mono, 20 ms
     fec('silk_mono', [voiced(1.0, 16000)], 16000, 20, 32000, MODE_SILK_ONLY, 16000)
     # SILK wideband stereo, 40 ms: two SILK frames in a packet, an LBRR copy of each, mid and side

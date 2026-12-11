@@ -6,7 +6,7 @@
 use super::frame::Control;
 use super::lpc::{bwexpander, lpc_analysis_filter, lpc_inverse_pred_gain, nlsf2a};
 use super::macros::{
-    clz32, inverse32_varq, rand, rshift_round, sat16, smlawb, smulbb, smulwb, smulww, sqrt_approx, sum_sqr_shift,
+    clz32, inverse32_varq, lshift_sat32, rand, rshift_round, sat16, smlawb, smulbb, smulwb, smulww, sqrt_approx, sum_sqr_shift,
 };
 use super::{ChannelState, LTP_ORDER, MAX_LPC_ORDER, TYPE_NO_VOICE_ACTIVITY, TYPE_VOICED};
 
@@ -213,7 +213,8 @@ fn conceal(st: &mut ChannelState, ctrl: &mut Control, frame: &mut [i16]) {
             pred = smlawb(pred, s_ltp_q14[base + MAX_LPC_ORDER + i - j - 1], i32::from(a_q12[j]));
         }
         let p = base + MAX_LPC_ORDER + i;
-        s_ltp_q14[p] = s_ltp_q14[p].wrapping_add(pred.wrapping_shl(4));
+        // (saturating, as in decoding)
+        s_ltp_q14[p] = s_ltp_q14[p].saturating_add(lshift_sat32(pred, 4));
         if let Some(o) = frame.get_mut(i) {
             *o = sat16(rshift_round(smulww(s_ltp_q14[p], prev_gain_q10[1]), 8)) as i16;
         }
@@ -389,6 +390,17 @@ mod tests {
         assert_eq!(st.loss_cnt, 6);
         assert!(energies[0] > 0, "{energies:?}");
         assert!(energies[5] < energies[0], "{energies:?}");
+    }
+
+    #[test]
+    fn a_concealed_prediction_too_loud_to_fit_saturates() {
+        let mut st = state();
+        st.first_frame_after_reset = false;
+        st.plc.prev_lpc_q12[0] = i16::MAX;
+        st.s_lpc_q14_buf = [i32::MAX; MAX_LPC_ORDER];
+        let mut frame = [0i16; 320];
+        conceal(&mut st, &mut Control::default(), &mut frame);
+        assert_eq!(frame[0], i16::MAX);
     }
 
     #[test]

@@ -325,3 +325,19 @@ fn a_damaged_packet_is_made_up_from_the_next_packets_copy() {
     let rest = made_up.samples[after..].iter().zip(&whole.samples[after..]).fold(0.0f32, |m, (a, b)| m.max((a - b).abs()));
     assert!(rest < 0.05, "{rest}");
 }
+
+/// A mono decoder mixes stereo packets down, so, as libopus's does, it never inverts a band's side (which the encoder
+/// may do in the bands it codes as one: the mix of the two would cancel there).
+#[test]
+fn a_mono_decoder_mixes_stereo_down_as_libopus_does() {
+    for name in ["celt_stereo", "hybrid_stereo"] {
+        let (_, packets, reference) = fixture(name, "mono");
+        let mut d = fabric_opus::Decoder::new(1).unwrap();
+        let mut decoded = Vec::new();
+        for p in &packets {
+            decoded.extend(d.decode(p).unwrap_or_else(|err| panic!("{name}: {err}")));
+        }
+        let (worst, snr) = measure(&format!("{name} as mono"), &decoded, &reference, |_| false);
+        assert!(worst <= 1e-6 && snr >= 120.0, "{name} as mono: off by up to {worst:e}, SNR {snr:.1} dB");
+    }
+}

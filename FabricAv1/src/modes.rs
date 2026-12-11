@@ -1719,8 +1719,10 @@ mod tests {
     }
 }
 
+/// Frames of random sizes, formats and tools, decoded from tiles of random data and filtered, never panic and leave
+/// every sample within the bit depth: what fuzzing the fixtures misses, as their headers stay close to the original.
 #[cfg(test)]
-mod fuzz_tmp {
+mod random_frames {
     use crate::cdfs::Cdfs;
     use crate::consts::*;
     use crate::frame::{FrameBuf, FrameState, LrUnit};
@@ -1758,7 +1760,8 @@ mod fuzz_tmp {
         }
     }
 
-    pub fn run(seed: u64) -> String {
+    /// Makes and decodes one frame: whether its tiles decoded without an error.
+    fn run(seed: u64) -> bool {
         let mut r = Rng(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
         for _ in 0..8 {
             r.next();
@@ -2014,11 +2017,6 @@ mod fuzz_tmp {
         if h.use_ref_frame_mvs {
             crate::motion_field::estimate(&mut st, &h, &seq, &refs);
         }
-        let desc = format!(
-            "seed {seed}: {}x{} (up {}) bd {bd} fmt {fmt} sb {sb} intra {} ibc {} lossless {} txmode {} seg {}",
-            h.frame_width, h.frame_height, h.upscaled_width, h.frame_is_intra, h.allow_intrabc,
-            h.coded_lossless, h.tx_mode, h.segmentation_enabled
-        );
         // Tiles
         let sb4 = sb / 4;
         let mut col_starts = vec![0usize];
@@ -2074,7 +2072,7 @@ mod fuzz_tmp {
             }
         }
         if !ok {
-            return format!("{desc} -> err");
+            return false;
         }
         if h.loop_filter_level[0] != 0 || h.loop_filter_level[1] != 0 {
             crate::loop_filter::filter_frame(&mut st, &h, &seq);
@@ -2093,28 +2091,21 @@ mod fuzz_tmp {
         }
         assert!(st.cur.planes.iter().all(|p| p.data.iter().all(|&v| u64::from(v) <= pmax)), "sample range");
         let _ = crate::motion_field::store(&st, &h, &seq, &refs);
-        format!("{desc} -> ok")
+        true
     }
 
     #[test]
-    fn fuzz_tmp_many() {
-        let start: u64 = std::env::var("FZ_START").ok().and_then(|s| s.parse().ok()).unwrap_or(0);
-        let count: u64 = std::env::var("FZ_COUNT").ok().and_then(|s| s.parse().ok()).unwrap_or(300);
-        let mut bad = Vec::new();
-        let (mut oks, mut errs) = (0, 0);
-        for seed in start..start + count {
+    fn random_frames_decode_or_fail_without_panicking() {
+        let mut panicked = Vec::new();
+        let mut decoded = 0;
+        for seed in 0..300 {
             match std::panic::catch_unwind(|| run(seed)) {
-                Ok(d) => {
-                    if d.ends_with("ok") { oks += 1 } else { errs += 1 }
-                    if std::env::var("FZ_V").is_ok() { eprintln!("{d}"); }
-                }
-                Err(_) => {
-                    eprintln!("PANIC at seed {seed}");
-                    bad.push(seed);
-                }
+                Ok(ok) => decoded += usize::from(ok),
+                Err(_) => panicked.push(seed),
             }
         }
-        eprintln!("ok {oks} err {errs} panics {bad:?}");
-        assert!(bad.is_empty());
+        assert!(panicked.is_empty(), "seeds that panicked: {panicked:?}");
+        // Most tiles of random data are read to their end, so the filters after them are reached too
+        assert!(decoded > 100, "only {decoded} of 300 frames decoded");
     }
 }

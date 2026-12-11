@@ -174,7 +174,7 @@ pub fn log2lin(in_log_q7: i32) -> i32 {
     if in_log_q7 < 0 {
         return 0;
     }
-    if in_log_q7 >> 7 >= 31 {
+    if in_log_q7 >= 3967 {
         return i32::MAX;
     }
     let out = 1i32 << (in_log_q7 >> 7);
@@ -275,6 +275,9 @@ mod tests {
         }
         assert_eq!(log2lin(-1), 0);
         assert_eq!(log2lin(7 << 7), 128);
+        // (the top of the range, 31 in Q7 less one, is the largest value, as in the reference)
+        assert_eq!(log2lin(3967), i32::MAX);
+        assert!(log2lin(3966) < i32::MAX);
     }
 
     #[test]

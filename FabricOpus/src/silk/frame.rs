@@ -4,7 +4,7 @@
 //! runs them through the long-term (pitch) and short-term (LPC) predictors.
 
 use super::lpc::{bwexpander, lpc_analysis_filter, nlsf2a, nlsf_decode, nlsf_unpack};
-use super::macros::{div32_varq, inverse32_varq, log2lin, rand, rshift_round, sat16, smlawb, smulwb, smulww};
+use super::macros::{div32_varq, inverse32_varq, log2lin, lshift_sat32, rand, rshift_round, sat16, smlawb, smulwb, smulww};
 use super::tables::*;
 use super::{ChannelState, LTP_ORDER, MAX_LPC_ORDER, TYPE_VOICED};
 use crate::range::RangeDecoder;
@@ -385,7 +385,8 @@ pub fn decode_core(st: &mut ChannelState, ctrl: &mut Control, xq: &mut [i16], pu
             for j in 0..order {
                 pred = smlawb(pred, s_lpc[MAX_LPC_ORDER + i - j - 1], i32::from(a_q12[j]));
             }
-            s_lpc[MAX_LPC_ORDER + i] = res_q14[i].wrapping_add(pred.wrapping_shl(4));
+            // (saturating, as libopus does, so a prediction too loud to fit stays loud rather than flipping sign)
+            s_lpc[MAX_LPC_ORDER + i] = res_q14[i].saturating_add(lshift_sat32(pred, 4));
             xq[k * subfr_length + i] = sat16(rshift_round(smulww(s_lpc[MAX_LPC_ORDER + i], gain_q10), 8)) as i16;
         }
         s_lpc.copy_within(subfr_length..subfr_length + MAX_LPC_ORDER, 0);
@@ -409,6 +410,23 @@ mod tests {
         let mut prev = 50;
         gains_dequant(&mut g, &[0, 4, 4, 4], &mut prev, false, 1);
         assert_eq!(prev, 34);
+    }
+
+    #[test]
+    fn a_prediction_too_loud_to_fit_saturates() {
+        // A filter predicting each sample as about eight times the last, over a history at the top of the range: the
+        // sum doesn't fit in 32 bits, and comes out as loud as it can, not wrapped round to something small
+        let mut st = ChannelState::new();
+        st.nb_subfr = 4;
+        st.set_fs(16, 48000);
+        st.s_lpc_q14_buf = [i32::MAX; MAX_LPC_ORDER];
+        st.indices.nlsf_interp_coef_q2 = 4;
+        let mut ctrl = Control { gains_q16: [1 << 16; 4], ..Control::default() };
+        ctrl.pred_coef_q12[0][0] = i16::MAX;
+        ctrl.pred_coef_q12[1][0] = i16::MAX;
+        let mut xq = [0i16; 320];
+        decode_core(&mut st, &mut ctrl, &mut xq, &[0; 320]);
+        assert_eq!(xq[0], i16::MAX);
     }
 
     #[test]

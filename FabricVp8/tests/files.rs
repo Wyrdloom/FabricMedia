@@ -102,7 +102,7 @@ fn damaged_files_never_panic() {
         for frame in &frames {
             let mut data = frame.data.to_vec();
             match round % 3 {
-                // Bytes changed here and there (the key frame's start code left alone half the time)
+                // Bytes changed here and there
                 0 => {
                     for _ in 0..1 + next() % 8 {
                         let at = next() as usize % data.len();

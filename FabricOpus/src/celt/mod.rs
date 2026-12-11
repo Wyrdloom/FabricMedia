@@ -271,7 +271,7 @@ impl CeltDecoder {
             let y = if c == 2 { Some(&mut ys[..n]) } else { None };
             bands::quant_all_bands(start, end, xs, y, &mut collapse_masks, &alloc.pulses, short_blocks, spread, alloc.dual_stereo,
                 alloc.intensity, &tf_res, (len as i32 * (8 << BITRES)) - anti_collapse_rsv, alloc.balance, dec, lm, alloc.coded_bands,
-                &mut self.rng);
+                &mut self.rng, self.channels == 1);
         }
         let anti_collapse_on = anti_collapse_rsv > 0 && dec.bits(1) != 0;
         energy::unquant_finalise(start, end, &mut self.old_band_e, &alloc.fine_quant, &alloc.fine_priority, len as i32 * 8 - dec.tell(),

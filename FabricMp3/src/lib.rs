@@ -14,12 +14,15 @@ use tables::*;
 pub enum Mp3Error {
     /// No MPEG audio frame was found.
     NotMp3,
+    /// It decodes to more sound than is held at once.
+    TooLong,
 }
 
 impl fmt::Display for Mp3Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Mp3Error::NotMp3 => write!(f, "No MPEG audio frames were found in this file."),
+            Mp3Error::TooLong => write!(f, "The MP3 file is too long to decode whole."),
         }
     }
 }
@@ -1454,9 +1457,26 @@ pub fn xing(frame: &[u8]) -> Option<Gapless> {
 /// encoder's own delay.
 pub const DECODER_DELAY: u32 = 529;
 
+/// The most samples a whole sound decodes to (all channels: 4 GB of them, about three hours of 48 kHz stereo). A few
+/// kilobytes of a crafted file can ask for far more than any computer holds, and running out ends the whole program.
+const MOST_SAMPLES: usize = 1 << 30;
+
+/// Adds `more` to the sound decoded, or says it's too long: past `most`, or more than there's memory for.
+fn add(samples: &mut Vec<f32>, more: &[f32], most: usize) -> Result<(), Mp3Error> {
+    if samples.len().saturating_add(more.len()) > most || samples.try_reserve(more.len()).is_err() {
+        return Err(Mp3Error::TooLong);
+    }
+    samples.extend_from_slice(more);
+    Ok(())
+}
+
 /// Decodes a whole MP3 file (or any MPEG audio): an ID3v2 tag at its start skipped, and with a LAME tag, the encoder's
 /// delay and padding dropped, as players do.
 pub fn decode(data: &[u8]) -> Result<Audio, Mp3Error> {
+    decode_within(data, MOST_SAMPLES)
+}
+
+fn decode_within(data: &[u8], most: usize) -> Result<Audio, Mp3Error> {
     let mut at = id3v2_len(data).min(data.len());
     let mut decoder = Decoder::new();
     let mut pcm = [0.0f32; MAX_SAMPLES_PER_FRAME];
@@ -1483,7 +1503,7 @@ pub fn decode(data: &[u8]) -> Result<Audio, Mp3Error> {
             if sample_rate == 0 {
                 (sample_rate, channels) = (info.hz, info.channels);
             }
-            samples.extend_from_slice(&pcm[..n * usize::from(info.channels)]);
+            add(&mut samples, &pcm[..n * usize::from(info.channels)], most)?;
         }
         at += info.frame_bytes;
     }
@@ -1547,5 +1567,13 @@ mod tests {
             noise[at..at + 4].copy_from_slice(&[0xFF, 0xFB, 0x90, 0x00]);
         }
         let _ = decode(&noise);
+    }
+
+    /// A sound past the most kept is an error, not all the memory there is.
+    #[test]
+    fn a_sound_too_long_is_refused() {
+        let data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mono22.mp3")).unwrap();
+        assert!(decode(&data).is_ok());
+        assert_eq!(decode_within(&data, 1000).map(|a| a.samples.len()), Err(Mp3Error::TooLong));
     }
 }

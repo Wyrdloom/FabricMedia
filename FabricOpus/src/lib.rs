@@ -48,6 +48,8 @@ pub enum OpusError {
     BadRate,
     /// A packet is damaged, or isn't Opus.
     InvalidPacket,
+    /// It decodes to more sound than is held at once.
+    TooLong,
 }
 
 impl fmt::Display for OpusError {
@@ -58,6 +60,7 @@ impl fmt::Display for OpusError {
             OpusError::BadChannels => write!(f, "An Opus stream has one or two channels."),
             OpusError::BadRate => write!(f, "Opus decodes to 8, 12, 16, 24 or 48 kHz."),
             OpusError::InvalidPacket => write!(f, "The Opus audio is damaged and can't be decoded."),
+            OpusError::TooLong => write!(f, "The Opus audio is too long to decode whole."),
         }
     }
 }
@@ -72,12 +75,29 @@ pub struct Audio {
     pub samples: Vec<f32>,
 }
 
+/// The most samples a whole sound decodes to (all channels: 4 GB of them, about three hours of 48 kHz stereo). A few
+/// kilobytes of a crafted file can ask for far more than any computer holds, and running out ends the whole program.
+const MOST_SAMPLES: usize = 1 << 30;
+
+/// Adds `more` to the sound decoded, or says it's too long: past `most`, or more than there's memory for.
+fn add(samples: &mut Vec<f32>, more: &[f32], most: usize) -> Result<(), OpusError> {
+    if samples.len().saturating_add(more.len()) > most || samples.try_reserve(more.len()).is_err() {
+        return Err(OpusError::TooLong);
+    }
+    samples.extend_from_slice(more);
+    Ok(())
+}
+
 /// Decodes a stream from its packets: the `OpusHead` packet, then the audio packets (an `OpusTags` packet among them
 /// is skipped). The header's pre-skip is dropped from the start and its output gain applied; `end_granule` (Ogg's
 /// last granule position, which counts 48 kHz samples from the start, pre-skip included) trims the end. A packet that
 /// can't be decoded is made up, as a player does, unless nothing at all decodes: from the forward error correction
 /// data in the packet after it, where that has some, otherwise concealed.
 pub fn decode_packets(head_packet: &[u8], packets: &[&[u8]], end_granule: Option<u64>) -> Result<Audio, OpusError> {
+    decode_within(head_packet, packets, end_granule, MOST_SAMPLES)
+}
+
+fn decode_within(head_packet: &[u8], packets: &[&[u8]], end_granule: Option<u64>, most: usize) -> Result<Audio, OpusError> {
     let head = OpusHead::parse(head_packet)?;
     let mut decoder = MultistreamDecoder::new(&head)?;
     let channels = decoder.channels();
@@ -92,7 +112,7 @@ pub fn decode_packets(head_packet: &[u8], packets: &[&[u8]], end_granule: Option
         match decoder.decode(p) {
             Ok(pcm) => {
                 decoded_any = true;
-                samples.extend(pcm);
+                add(&mut samples, &pcm, most)?;
             }
             Err(e) => {
                 first_error.get_or_insert(e);
@@ -101,7 +121,7 @@ pub fn decode_packets(head_packet: &[u8], packets: &[&[u8]], end_granule: Option
                 // From the next packet's copy of it, when it has one
                 let next = packets[i + 1..].iter().find(|q| !is_header(q));
                 if let Some(pcm) = next.and_then(|q| decoder.decode_fec(q, frames).ok()).filter(|pcm| pcm.len() == frames * channels) {
-                    samples.extend(pcm);
+                    add(&mut samples, &pcm, most)?;
                     continue;
                 }
                 // Otherwise concealed
@@ -114,7 +134,7 @@ pub fn decode_packets(head_packet: &[u8], packets: &[&[u8]], end_granule: Option
                     lost.extend(pcm);
                 }
                 lost.resize(frames * channels, 0.0);
-                samples.extend(lost);
+                add(&mut samples, &lost, most)?;
             }
         }
     }
@@ -166,6 +186,14 @@ mod tests {
             let s = e.to_string();
             assert!(s.ends_with('.') && s.starts_with(|c: char| c.is_uppercase()), "{s}");
         }
+    }
+
+    /// A sound past the most kept is an error, not all the memory there is (200 KB of two-byte packets was).
+    #[test]
+    fn a_sound_too_long_is_refused() {
+        let packets: [&[u8]; 2] = [&[0xF8, 0xFF, 0xFF], &[0xF8, 0xFF, 0xFF]];
+        assert!(decode_within(&head(1, 0, 0), &packets, None, 1920).is_ok());
+        assert_eq!(decode_within(&head(1, 0, 0), &packets, None, 1919), Err(OpusError::TooLong));
     }
 
     #[test]

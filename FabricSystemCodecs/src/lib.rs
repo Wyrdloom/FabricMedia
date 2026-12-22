@@ -249,6 +249,11 @@ pub fn decode_aac_in(decoders: &dyn Decoders, config: &[u8], packets: &[&[u8]]) 
 #[cfg_attr(not(any(windows, unix)), allow(dead_code))]
 pub(crate) type SoundFrame = Result<(u16, Vec<f32>), String>;
 
+/// The most samples a whole sound decodes to (all channels: 4 GB of them, about three hours of 48 kHz stereo), as the
+/// other sound decoders' (a test's, few enough to reach).
+#[cfg_attr(not(any(windows, unix)), allow(dead_code))]
+const MOST_SAMPLES: usize = if cfg!(test) { 1 << 22 } else { 1 << 30 };
+
 /// Each packet's frames gathered into one sound, as every system's AAC decoder gives them.
 #[derive(Default)]
 #[cfg_attr(not(any(windows, unix)), allow(dead_code))]
@@ -260,10 +265,18 @@ pub(crate) struct Gathered {
     /// Frames lost before the first one decoded, whose length isn't known until then.
     lost_first: usize,
     said: Option<String>,
+    /// It came to more than is held at once: nothing more is kept, and it ends as an error.
+    too_long: bool,
 }
 
 #[cfg_attr(not(any(windows, unix)), allow(dead_code))]
 impl Gathered {
+    /// Whether there's room for `more` samples, else the sound is too long.
+    fn room(&mut self, more: usize) -> bool {
+        self.too_long |= self.samples.len().saturating_add(more) > MOST_SAMPLES || self.samples.try_reserve(more).is_err();
+        !self.too_long
+    }
+
     /// A packet's frames (each its channels and samples, or why it can't be read), or why the packet couldn't be
     /// decoded.
     pub(crate) fn add(&mut self, packet: Result<Vec<SoundFrame>, CodecError>) {
@@ -272,6 +285,9 @@ impl Gathered {
             Err(why) => vec![Err(why.to_string())],
         };
         for frame in frames {
+            if self.too_long {
+                return;
+            }
             match frame {
                 Ok((channels, samples)) if channels > 0 && (self.channels == 0 || self.channels == channels) => {
                     self.channels = channels;
@@ -279,6 +295,9 @@ impl Gathered {
                     // (Frames lost before the first decoded: their silence, now its length is known, so it keeps its
                     // time)
                     let lost = std::mem::take(&mut self.lost_first) * self.frame * usize::from(channels);
+                    if !self.room(lost.saturating_add(samples.len())) {
+                        return;
+                    }
                     self.samples.resize(self.samples.len() + lost, 0.0);
                     self.samples.extend(samples);
                 }
@@ -288,7 +307,10 @@ impl Gathered {
                     if self.channels == 0 {
                         self.lost_first += 1;
                     }
-                    self.samples.resize(self.samples.len() + self.frame * usize::from(self.channels), 0.0);
+                    let silence = self.frame * usize::from(self.channels);
+                    if self.room(silence) {
+                        self.samples.resize(self.samples.len() + silence, 0.0);
+                    }
                 }
             }
         }
@@ -296,6 +318,9 @@ impl Gathered {
 
     /// The sound, at the rate the decoder gave.
     pub(crate) fn finish(self, rate: Option<u32>) -> Result<Sound, CodecError> {
+        if self.too_long {
+            return Err(CodecError::Decode(String::from("This AAC sound is too long to decode whole.")));
+        }
         match rate {
             Some(sample_rate) if self.channels > 0 && !self.samples.is_empty() => Ok(Sound { sample_rate, channels: self.channels, samples: self.samples }),
             _ => Err(CodecError::Decode(format!("This AAC sound couldn't be decoded{}.", self.said.map(|why| format!(": {}", why.trim_end_matches('.'))).unwrap_or_default()))),
@@ -324,6 +349,17 @@ mod tests {
         nothing.add(Err(CodecError::Decode(String::from("Decoding failed."))));
         assert_eq!(nothing.finish(Some(44_100)), Err(CodecError::Decode(String::from("This AAC sound couldn't be decoded: Decoding failed."))));
         assert_eq!(VideoCodec::Hevc.name(), "HEVC");
+    }
+
+    /// A sound past the most kept ends as an error, its lost frames' silence counted too.
+    #[test]
+    fn a_sound_too_long_is_refused() {
+        let mut gathered = Gathered::default();
+        gathered.add(Ok(vec![Ok((2, vec![0.5; MOST_SAMPLES / 2]))]));
+        gathered.add(Err(CodecError::Decode(String::from("damaged"))));
+        assert!(!gathered.too_long);
+        gathered.add(Err(CodecError::Decode(String::from("damaged"))));
+        assert!(gathered.finish(Some(44_100)).unwrap_err().to_string().contains("too long"));
     }
 
     /// Stand-in decoders: the codec and setup each was asked for, and a video decoder that gives each frame's

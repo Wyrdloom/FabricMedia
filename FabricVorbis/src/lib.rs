@@ -17,6 +17,8 @@ pub enum VorbisError {
     Truncated,
     /// Something that can't be right, or isn't decoded here: which, in words.
     Corrupt(&'static str),
+    /// It decodes to more sound than is held at once.
+    TooLong,
 }
 
 impl fmt::Display for VorbisError {
@@ -25,6 +27,7 @@ impl fmt::Display for VorbisError {
             VorbisError::NotVorbis => write!(f, "This isn't Vorbis audio."),
             VorbisError::Truncated => write!(f, "The Vorbis audio ends early."),
             VorbisError::Corrupt(what) => write!(f, "The Vorbis audio can't be decoded: {what}."),
+            VorbisError::TooLong => write!(f, "The Vorbis audio is too long to decode whole."),
         }
     }
 }
@@ -848,16 +851,33 @@ pub struct Audio {
     pub samples: Vec<f32>,
 }
 
+/// The most samples a whole sound decodes to (all channels: 4 GB of them, about three hours of 48 kHz stereo). A few
+/// kilobytes of a crafted file can ask for far more than any computer holds, and running out ends the whole program.
+const MOST_SAMPLES: usize = 1 << 30;
+
+/// Adds `more` to the sound decoded, or says it's too long: past `most`, or more than there's memory for.
+fn add(samples: &mut Vec<f32>, more: &[f32], most: usize) -> Result<()> {
+    if samples.len().saturating_add(more.len()) > most || samples.try_reserve(more.len()).is_err() {
+        return Err(VorbisError::TooLong);
+    }
+    samples.extend_from_slice(more);
+    Ok(())
+}
+
 /// Decodes a stream from its packets: the three headers, then audio. `last_granule`, when known (the Ogg page's), is
 /// how many frames the stream has, and what's decoded past it is dropped.
 pub fn decode_packets(packets: &[&[u8]], last_granule: Option<u64>) -> Result<Audio> {
+    decode_within(packets, last_granule, MOST_SAMPLES)
+}
+
+fn decode_within(packets: &[&[u8]], last_granule: Option<u64>, most: usize) -> Result<Audio> {
     if packets.len() < 3 {
         return Err(VorbisError::NotVorbis);
     }
     let mut decoder = Decoder::new(packets[0], packets[2])?;
     let mut samples = Vec::new();
     for p in &packets[3..] {
-        samples.extend(decoder.packet(p)?);
+        add(&mut samples, &decoder.packet(p)?, most)?;
     }
     let channels = usize::from(decoder.channels);
     if let Some(total) = last_granule {
@@ -1063,5 +1083,15 @@ mod tests {
         assert_eq!(read(&[1, 0]), 5);
         assert_eq!(read(&[1, 1, 0]), 6);
         assert_eq!(read(&[1, 1, 1]), 7);
+    }
+
+    /// A sound past the most kept is an error, not all the memory there is.
+    #[test]
+    fn a_sound_too_long_is_refused() {
+        let bytes = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/mono22.ogg")).unwrap();
+        let packets = fabric_ogg::stream(&fabric_ogg::packets(&bytes).unwrap(), b"\x01vorbis");
+        let packets: Vec<&[u8]> = packets.iter().map(|p| p.data.as_slice()).collect();
+        assert!(decode_packets(&packets, None).is_ok());
+        assert_eq!(decode_within(&packets, None, 1000), Err(VorbisError::TooLong));
     }
 }

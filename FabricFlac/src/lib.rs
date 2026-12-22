@@ -43,6 +43,8 @@ pub enum FlacError {
     /// A frame's header or body that can't be right: a reserved code, a CRC that doesn't match, a sample size or block
     /// size it can't have. Which, in words.
     Corrupt(&'static str),
+    /// It decodes to more sound than is held at once.
+    TooLong,
 }
 
 impl fmt::Display for FlacError {
@@ -51,6 +53,7 @@ impl fmt::Display for FlacError {
             FlacError::NotFlac => write!(f, "This isn't a FLAC file."),
             FlacError::Truncated => write!(f, "The FLAC file ends early."),
             FlacError::Corrupt(what) => write!(f, "The FLAC file is damaged: {what}."),
+            FlacError::TooLong => write!(f, "The FLAC file is too long to decode whole."),
         }
     }
 }
@@ -464,8 +467,25 @@ fn lpc(s: &mut [i64], coefficients: &[i64], shift: u32) {
     }
 }
 
+/// The most samples a whole sound decodes to (all channels: 4 GB of them, about three hours of 48 kHz stereo). A few
+/// kilobytes of a crafted file can ask for far more than any computer holds, and running out ends the whole program.
+const MOST_SAMPLES: usize = 1 << 30;
+
+/// Adds `more` to the sound decoded, or says it's too long: past `most`, or more than there's memory for.
+fn add(samples: &mut Vec<f32>, more: &[f32], most: usize) -> Result<(), FlacError> {
+    if samples.len().saturating_add(more.len()) > most || samples.try_reserve(more.len()).is_err() {
+        return Err(FlacError::TooLong);
+    }
+    samples.extend_from_slice(more);
+    Ok(())
+}
+
 /// Decodes a whole FLAC stream.
 pub fn decode(data: &[u8]) -> Result<Audio, FlacError> {
+    decode_within(data, MOST_SAMPLES)
+}
+
+fn decode_within(data: &[u8], most: usize) -> Result<Audio, FlacError> {
     let mut reader = Reader::new(data)?;
     let info = reader.info;
     // (Room made ahead for what the header says, but never more than the data could plausibly hold: the header's a
@@ -473,7 +493,7 @@ pub fn decode(data: &[u8]) -> Result<Audio, FlacError> {
     let said = (info.total_frames as usize).saturating_mul(usize::from(info.channels));
     let mut samples = Vec::with_capacity(said.min(data.len().saturating_mul(4)));
     while let Some(block) = reader.next_block() {
-        samples.extend(block?);
+        add(&mut samples, &block?, most)?;
     }
     Ok(Audio { sample_rate: info.sample_rate, channels: info.channels, samples })
 }
@@ -492,6 +512,16 @@ mod tests {
     }
 
     use super::*;
+
+    /// A sound past the most kept is an error, not all the memory there is (52 KB of blocks of one value asked for
+    /// over 4 GB, and aborted).
+    #[test]
+    fn a_sound_too_long_is_refused() {
+        let data = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/stereo16_lpc.flac")).unwrap();
+        let whole = decode(&data).unwrap().samples.len();
+        assert_eq!(decode_within(&data, whole).map(|a| a.samples.len()), Ok(whole));
+        assert_eq!(decode_within(&data, whole - 1).map(|a| a.samples.len()), Err(FlacError::TooLong));
+    }
 
     /// A frame of two channels in a stream that says it has one is damage: its samples would be given as one
     /// channel's, twice as long.

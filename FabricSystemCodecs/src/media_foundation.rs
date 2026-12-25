@@ -605,11 +605,15 @@ impl Format {
         Ok(Format { layout_depth: if wide { (10, true) } else { (8, false) }, height, stride, shown, matrix, full_range })
     }
 
-    /// A picture's bytes (Y rows, then the interleaved UV rows below them) as RGBA, cropped to the part shown.
-    fn picture(&self, tag: i64, bytes: &[u8]) -> Result<Picture, CodecError> {
+    /// A picture's bytes (Y rows, then the interleaved UV rows below them) as RGBA, cropped to the part shown, when it's
+    /// `wanted`: else without its pixels.
+    fn picture(&self, tag: i64, bytes: &[u8], wanted: bool) -> Result<Picture, CodecError> {
         let (x, y, w, h) = self.shown;
         if w == 0 || h == 0 {
             return Err(CodecError::Decode(String::from("Windows' decoder gave a picture with no size.")));
+        }
+        if !wanted {
+            return Ok(Picture { tag, width: w as u32, height: h as u32, rgba: Vec::new() });
         }
         let (depth, high_bits) = self.layout_depth;
         let bytes_per = if depth > 8 { 2 } else { 1 };
@@ -634,6 +638,8 @@ pub struct Video {
     sets: Option<ParameterSets>,
     /// Whether the parameter sets go before the next frame (the first, and after a reset).
     send_sets: bool,
+    /// Pictures tagged below this are given without their pixels.
+    skip: i64,
 }
 
 impl Video {
@@ -664,7 +670,7 @@ impl Video {
         let format = transform.output_type().and_then(|t| Format::read(&t, subtype)).ok();
         transform.message(MFT_MESSAGE_NOTIFY_BEGIN_STREAMING)?;
         transform.message(MFT_MESSAGE_NOTIFY_START_OF_STREAM)?;
-        Ok(Video { transform, subtype, format, sets, send_sets: true })
+        Ok(Video { transform, subtype, format, sets, send_sets: true, skip: i64::MIN })
     }
 
     pub fn decode(&mut self, data: &[u8], tag: i64) -> Result<Vec<Picture>, CodecError> {
@@ -677,21 +683,25 @@ impl Video {
             None => data.to_vec(),
         };
         let mut pictures = Vec::new();
-        let (subtype, format) = (&mut self.subtype, &mut self.format);
-        let mut ready = |t: &Transform| take_pictures(t, subtype, format, &mut pictures);
+        let (subtype, format, skip) = (&mut self.subtype, &mut self.format, self.skip);
+        let mut ready = |t: &Transform| take_pictures(t, subtype, format, skip, &mut pictures);
         self.transform.input(&annex_b, tag, &mut ready)?;
         // (Once the decoder has taken them: a frame it refused leaves the parameter sets to go before the next)
         self.send_sets = false;
-        take_pictures(&self.transform, &mut self.subtype, &mut self.format, &mut pictures)?;
+        take_pictures(&self.transform, &mut self.subtype, &mut self.format, self.skip, &mut pictures)?;
         Ok(pictures)
     }
 
     pub fn finish(&mut self) -> Result<Vec<Picture>, CodecError> {
         self.transform.message(MFT_MESSAGE_COMMAND_DRAIN)?;
         let mut pictures = Vec::new();
-        take_pictures(&self.transform, &mut self.subtype, &mut self.format, &mut pictures)?;
+        take_pictures(&self.transform, &mut self.subtype, &mut self.format, self.skip, &mut pictures)?;
         self.send_sets = true;
         Ok(pictures)
+    }
+
+    pub fn skip_before(&mut self, tag: i64) {
+        self.skip = tag;
     }
 
     pub fn reset(&mut self) {
@@ -701,7 +711,7 @@ impl Video {
 }
 
 /// Every picture the decoder has ready, its output's format read again when it changes.
-fn take_pictures(t: &Transform, subtype: &mut Guid, format: &mut Option<Format>, pictures: &mut Vec<Picture>) -> Result<(), CodecError> {
+fn take_pictures(t: &Transform, subtype: &mut Guid, format: &mut Option<Format>, skip: i64, pictures: &mut Vec<Picture>) -> Result<(), CodecError> {
     loop {
         let mut changed = |t: &Transform| {
             *subtype = t.choose_output(&[FORMAT_NV12, FORMAT_P010])?;
@@ -714,7 +724,7 @@ fn take_pictures(t: &Transform, subtype: &mut Guid, format: &mut Option<Format>,
         }
         let (time, bytes) = read_sample(&sample)?;
         if let Some(format) = format.as_ref() {
-            pictures.push(format.picture(time, &bytes)?);
+            pictures.push(format.picture(time, &bytes, time >= skip)?);
         }
     }
 }

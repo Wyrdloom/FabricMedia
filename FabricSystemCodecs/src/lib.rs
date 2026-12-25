@@ -147,6 +147,9 @@ pub trait VideoBackend: Send {
     fn decode(&mut self, frame: &[u8], tag: i64) -> Result<Vec<Picture>, CodecError>;
     fn finish(&mut self) -> Result<Vec<Picture>, CodecError>;
     fn reset(&mut self);
+
+    /// As [`VideoDecoder::skip_before`]: a backend may give every picture whole.
+    fn skip_before(&mut self, _tag: i64) {}
 }
 
 /// Where decoders come from: the computer's own ([`computer`]), or stand-ins a test gives (Fabric Media's player
@@ -212,6 +215,19 @@ impl VideoDecoder {
         match &mut self.inner {
             Inner::System(video) => video.decode(frame, tag),
             Inner::Backend(backend) => backend.decode(frame, tag),
+        }
+    }
+
+    /// Pictures tagged below `tag` won't be shown (they're decoded for those after them): from now on they may be given
+    /// without their pixels (`rgba` empty), which take longer to work out than some take to decode.
+    pub fn skip_before(&mut self, tag: i64) {
+        match &mut self.inner {
+            #[cfg(any(windows, all(unix, not(target_vendor = "apple"))))]
+            Inner::System(video) => video.skip_before(tag),
+            // (VideoToolbox gives them as RGB itself)
+            #[cfg(not(any(windows, all(unix, not(target_vendor = "apple")))))]
+            Inner::System(_) => {}
+            Inner::Backend(backend) => backend.skip_before(tag),
         }
     }
 

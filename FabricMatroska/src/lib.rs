@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::fmt;
+use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 
 /// Why a Matroska file couldn't be read.
@@ -161,15 +162,87 @@ const DISCARD_PADDING: u64 = 0x75A2;
 /// What a cluster of unknown size may hold; anything else ends it.
 const CLUSTER_CHILDREN: [u64; 7] = [CLUSTER_TIMESTAMP, SIMPLE_BLOCK, BLOCK_GROUP, 0xA7, 0xAB, 0x5854, 0xAF];
 
+/// A file's bytes, in memory or on disk.
+trait Bytes {
+    fn len(&self) -> usize;
+
+    /// The bytes at `range`, when they're all there.
+    fn bytes(&mut self, range: Range<usize>) -> Option<Cow<'_, [u8]>>;
+
+    fn byte(&mut self, at: usize) -> Option<u8> {
+        self.bytes(at..at.checked_add(1)?)?.first().copied()
+    }
+}
+
+impl Bytes for &[u8] {
+    fn len(&self) -> usize {
+        <[u8]>::len(self)
+    }
+
+    fn bytes(&mut self, range: Range<usize>) -> Option<Cow<'_, [u8]>> {
+        self.get(range).map(Cow::Borrowed)
+    }
+}
+
+/// A file on disk, read a little at a time where it's asked for.
+struct OnDisk<F> {
+    file: F,
+    len: usize,
+    /// What was last read, and where it starts.
+    held: Vec<u8>,
+    at: usize,
+}
+
+/// How much is read at once: a block's header and those of what's around it.
+const WINDOW: usize = 4096;
+
+impl<F: Read + Seek> OnDisk<F> {
+    fn new(mut file: F) -> Option<Self> {
+        let len = usize::try_from(file.seek(SeekFrom::End(0)).ok()?).ok()?;
+        Some(OnDisk { file, len, held: Vec::new(), at: 0 })
+    }
+}
+
+impl<F: Read + Seek> Bytes for OnDisk<F> {
+    fn len(&self) -> usize {
+        self.len
+    }
+
+    fn bytes(&mut self, range: Range<usize>) -> Option<Cow<'_, [u8]>> {
+        if range.start > range.end || range.end > self.len {
+            return None;
+        }
+        if range.start < self.at || range.end > self.at + self.held.len() {
+            let wanted = range.len().max(WINDOW).min(self.len - range.start);
+            self.held.clear();
+            self.file.seek(SeekFrom::Start(range.start as u64)).ok()?;
+            (&mut self.file).take(wanted as u64).read_to_end(&mut self.held).ok()?;
+            self.at = range.start;
+        }
+        self.held.get(range.start - self.at..range.end - self.at).map(Cow::Borrowed)
+    }
+}
+
+/// The most an element of setup or a number holds: far past any real one's (a sound's headers, a few kilobytes).
+const MOST_CONTENTS: usize = 64 * 1024 * 1024;
+
+/// What the element at `range` holds, in memory: setup and numbers, never frames.
+fn contents(data: &mut impl Bytes, range: Range<usize>) -> Result<Vec<u8>> {
+    if range.len() > MOST_CONTENTS {
+        return Err(MatroskaError::Corrupt("an element is too large"));
+    }
+    data.bytes(range).map(Cow::into_owned).ok_or(MatroskaError::Corrupt("an element is cut off"))
+}
+
 /// A variable-length number at `data[at..]`: its value (with the length marker kept for IDs, dropped for sizes, all
 /// ones being `None`, unknown) and its length.
-fn vint(data: &[u8], at: usize, keep_marker: bool) -> Result<(Option<u64>, usize)> {
-    let first = *data.get(at).ok_or(MatroskaError::Corrupt("a number is cut off"))?;
+fn vint(data: &mut impl Bytes, at: usize, keep_marker: bool) -> Result<(Option<u64>, usize)> {
+    let first = data.byte(at).ok_or(MatroskaError::Corrupt("a number is cut off"))?;
     if first == 0 {
         return Err(MatroskaError::Corrupt("a number is longer than 8 bytes"));
     }
     let len = first.leading_zeros() as usize + 1;
-    let bytes = data.get(at..at + len).ok_or(MatroskaError::Corrupt("a number is cut off"))?;
+    let bytes = data.bytes(at..at + len).ok_or(MatroskaError::Corrupt("a number is cut off"))?;
     let mut value = if keep_marker { u64::from(first) } else { u64::from(first) & (0xFF >> len) };
     for &b in &bytes[1..] {
         value = (value << 8) | u64::from(b);
@@ -187,7 +260,7 @@ struct Element {
 }
 
 /// The element at `data[at..end]`. An unknown size runs to `end`.
-fn element(data: &[u8], at: usize, end: usize) -> Result<Element> {
+fn element(data: &mut impl Bytes, at: usize, end: usize) -> Result<Element> {
     let (id, id_len) = vint(data, at, true)?;
     let (size, size_len) = vint(data, at + id_len, false)?;
     let start = at + id_len + size_len;
@@ -202,7 +275,7 @@ fn element(data: &[u8], at: usize, end: usize) -> Result<Element> {
 }
 
 /// The elements in `data[range]`, one after another.
-fn children(data: &[u8], range: Range<usize>) -> Result<Vec<Element>> {
+fn children(data: &mut impl Bytes, range: Range<usize>) -> Result<Vec<Element>> {
     let mut out = Vec::new();
     let mut at = range.start;
     while at < range.end {
@@ -235,15 +308,24 @@ fn float(bytes: &[u8]) -> f64 {
 
 /// Reads a Matroska or WebM file's tracks and frames.
 pub fn read(data: &[u8]) -> Result<File> {
+    read_file(&mut &*data)
+}
+
+/// [`read`], from a file on disk, of any size: only its index is read (what's around each frame), never the sound and
+/// pictures themselves, which each frame's `range` says where to find.
+pub fn read_from(file: impl Read + Seek) -> Result<File> {
+    read_file(&mut OnDisk::new(file).ok_or(MatroskaError::Corrupt("it couldn't be read"))?)
+}
+
+fn read_file(data: &mut impl Bytes) -> Result<File> {
     let header = element(data, 0, data.len()).map_err(|_| MatroskaError::NotMatroska)?;
     if header.id != EBML {
         return Err(MatroskaError::NotMatroska);
     }
-    let doc_type = children(data, header.body.clone())?
-        .iter()
-        .find(|e| e.id == DOC_TYPE)
-        .map(|e| String::from_utf8_lossy(&data[e.body.clone()]).trim_end_matches('\0').to_string())
-        .unwrap_or_else(|| String::from("matroska"));
+    let doc_type = match children(data, header.body.clone())?.into_iter().find(|e| e.id == DOC_TYPE) {
+        Some(e) => String::from_utf8_lossy(&contents(data, e.body)?).trim_end_matches('\0').to_string(),
+        None => String::from("matroska"),
+    };
     if doc_type != "matroska" && doc_type != "webm" {
         return Err(MatroskaError::NotMatroska);
     }
@@ -259,7 +341,7 @@ pub fn read(data: &[u8]) -> Result<File> {
     Ok(file)
 }
 
-fn read_segment(data: &[u8], body: Range<usize>, file: &mut File) -> Result<()> {
+fn read_segment(data: &mut impl Bytes, body: Range<usize>, file: &mut File) -> Result<()> {
     let mut scale = 1_000_000u64;
     let mut at = body.start;
     while at < body.end {
@@ -270,8 +352,8 @@ fn read_segment(data: &[u8], body: Range<usize>, file: &mut File) -> Result<()> 
                 let mut duration = None;
                 for c in children(data, e.body.clone())? {
                     match c.id {
-                        TIMESTAMP_SCALE => scale = uint(&data[c.body]).max(1),
-                        DURATION => duration = Some(float(&data[c.body])),
+                        TIMESTAMP_SCALE => scale = uint(&contents(data, c.body)?).max(1),
+                        DURATION => duration = Some(float(&contents(data, c.body)?)),
                         _ => {}
                     }
                 }
@@ -290,10 +372,12 @@ fn read_segment(data: &[u8], body: Range<usize>, file: &mut File) -> Result<()> 
     Ok(())
 }
 
-fn read_track(data: &[u8], body: Range<usize>) -> Result<Track> {
+fn read_track(data: &mut impl Bytes, body: Range<usize>) -> Result<Track> {
     let mut t = Track { number: 0, kind: Kind::Other(0), codec: String::new(), private: Vec::new(), default_duration: None, codec_delay: 0, sample_rate: 8_000.0, channels: 1, bit_depth: 0, width: 0, height: 0, strip: Vec::new() };
     for c in children(data, body)? {
-        let bytes = &data[c.body.clone()];
+        // (What isn't used is never read)
+        let used = [TRACK_NUMBER, TRACK_TYPE, CODEC_ID, CODEC_PRIVATE, CODEC_DELAY, DEFAULT_DURATION].contains(&c.id);
+        let bytes = &if used { contents(data, c.body.clone())? } else { Vec::new() };
         match c.id {
             TRACK_NUMBER => t.number = uint(bytes),
             TRACK_TYPE => {
@@ -309,7 +393,7 @@ fn read_track(data: &[u8], body: Range<usize>) -> Result<Track> {
             DEFAULT_DURATION => t.default_duration = Some(uint(bytes)),
             AUDIO => {
                 for a in children(data, c.body)? {
-                    let b = &data[a.body];
+                    let b = &contents(data, a.body)?;
                     match a.id {
                         SAMPLING_FREQUENCY => t.sample_rate = float(b),
                         CHANNELS => t.channels = uint(b),
@@ -321,8 +405,8 @@ fn read_track(data: &[u8], body: Range<usize>) -> Result<Track> {
             VIDEO => {
                 for v in children(data, c.body)? {
                     match v.id {
-                        PIXEL_WIDTH => t.width = uint(&data[v.body]),
-                        PIXEL_HEIGHT => t.height = uint(&data[v.body]),
+                        PIXEL_WIDTH => t.width = uint(&contents(data, v.body)?),
+                        PIXEL_HEIGHT => t.height = uint(&contents(data, v.body)?),
                         _ => {}
                     }
                 }
@@ -335,7 +419,7 @@ fn read_track(data: &[u8], body: Range<usize>) -> Result<Track> {
 }
 
 /// What a track's content encodings strip from each frame; other compression, and encryption, aren't read.
-fn read_encodings(data: &[u8], body: Range<usize>) -> Result<Vec<u8>> {
+fn read_encodings(data: &mut impl Bytes, body: Range<usize>) -> Result<Vec<u8>> {
     let mut strip = Vec::new();
     for enc in children(data, body)?.into_iter().filter(|e| e.id == CONTENT_ENCODING) {
         for part in children(data, enc.body)? {
@@ -346,8 +430,8 @@ fn read_encodings(data: &[u8], body: Range<usize>) -> Result<Vec<u8>> {
                     let mut settings = Vec::new();
                     for s in children(data, part.body)? {
                         match s.id {
-                            CONTENT_COMP_ALGO => algo = uint(&data[s.body]),
-                            CONTENT_COMP_SETTINGS => settings = data[s.body].to_vec(),
+                            CONTENT_COMP_ALGO => algo = uint(&contents(data, s.body)?),
+                            CONTENT_COMP_SETTINGS => settings = contents(data, s.body)?,
                             _ => {}
                         }
                     }
@@ -379,7 +463,7 @@ struct Group {
 
 /// A cluster's blocks; returns where the cluster ends (a cluster of unknown size ends at the first element it can't
 /// hold).
-fn read_cluster(data: &[u8], cluster: &Element, scale: u64, file: &mut File) -> Result<usize> {
+fn read_cluster(data: &mut impl Bytes, cluster: &Element, scale: u64, file: &mut File) -> Result<usize> {
     let mut base = 0i64;
     let mut at = cluster.body.start;
     while at < cluster.body.end {
@@ -389,16 +473,16 @@ fn read_cluster(data: &[u8], cluster: &Element, scale: u64, file: &mut File) -> 
         }
         at = e.body.end;
         match e.id {
-            CLUSTER_TIMESTAMP => base = uint(&data[e.body]).min(i64::MAX as u64) as i64,
+            CLUSTER_TIMESTAMP => base = uint(&contents(data, e.body)?).min(i64::MAX as u64) as i64,
             SIMPLE_BLOCK => read_block(data, e.body, base, scale, Group::default(), file)?,
             BLOCK_GROUP => {
                 let (mut block, mut group, mut referenced) = (None, Group::default(), false);
                 for c in children(data, e.body)? {
                     match c.id {
                         BLOCK => block = Some(c.body),
-                        BLOCK_DURATION => group.duration = Some(uint(&data[c.body]).saturating_mul(scale)),
+                        BLOCK_DURATION => group.duration = Some(uint(&contents(data, c.body)?).saturating_mul(scale)),
                         REFERENCE_BLOCK => referenced = true,
-                        DISCARD_PADDING => group.discard = int(&data[c.body]),
+                        DISCARD_PADDING => group.discard = int(&contents(data, c.body)?),
                         _ => {}
                     }
                 }
@@ -414,12 +498,12 @@ fn read_cluster(data: &[u8], cluster: &Element, scale: u64, file: &mut File) -> 
 }
 
 /// A byte of a block, as damage when it's past the block's end.
-fn byte(data: &[u8], at: usize, end: usize) -> Result<u8> {
-    data.get(at).copied().filter(|_| at < end).ok_or(MatroskaError::Corrupt("a block is cut short"))
+fn byte(data: &mut impl Bytes, at: usize, end: usize) -> Result<u8> {
+    data.byte(at).filter(|_| at < end).ok_or(MatroskaError::Corrupt("a block is cut short"))
 }
 
 /// A Xiph-laced size at `*at`: bytes added up while they're 255.
-fn xiph_size(data: &[u8], at: &mut usize, end: usize) -> Result<usize> {
+fn xiph_size(data: &mut impl Bytes, at: &mut usize, end: usize) -> Result<usize> {
     let mut size = 0usize;
     loop {
         let b = byte(data, *at, end)?;
@@ -432,7 +516,7 @@ fn xiph_size(data: &[u8], at: &mut usize, end: usize) -> Result<usize> {
 }
 
 /// One block: its track, time and flags, then its frames (one, or laced).
-fn read_block(data: &[u8], body: Range<usize>, base: i64, scale: u64, group: Group, file: &mut File) -> Result<()> {
+fn read_block(data: &mut impl Bytes, body: Range<usize>, base: i64, scale: u64, group: Group, file: &mut File) -> Result<()> {
     let end = body.end;
     let (track, len) = vint(data, body.start, false)?;
     let track = track.ok_or(MatroskaError::Corrupt("a block's track number"))?;
@@ -503,7 +587,7 @@ pub fn xiph_headers(private: &[u8]) -> Option<Vec<&[u8]>> {
     let mut at = 1;
     let mut sizes = Vec::with_capacity(count);
     for _ in 0..count - 1 {
-        sizes.push(xiph_size(private, &mut at, private.len()).ok()?);
+        sizes.push(xiph_size(&mut &*private, &mut at, private.len()).ok()?);
     }
     let mut out = Vec::with_capacity(count);
     for size in sizes {
@@ -533,12 +617,12 @@ mod tests {
 
     #[test]
     fn numbers_read_with_and_without_their_marker() {
-        assert_eq!(vint(&[0x81], 0, false).unwrap(), (Some(1), 1));
-        assert_eq!(vint(&[0x40, 0x02], 0, false).unwrap(), (Some(2), 2));
-        assert_eq!(vint(&[0x1A, 0x45, 0xDF, 0xA3], 0, true).unwrap(), (Some(EBML), 4));
-        assert_eq!(vint(&[0xFF], 0, false).unwrap(), (None, 1));
-        assert_eq!(vint(&[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF], 0, false).unwrap(), (None, 8));
-        assert!(vint(&[0x00], 0, false).is_err() && vint(&[0x40], 0, false).is_err());
+        assert_eq!(vint(&mut &[0x81][..], 0, false).unwrap(), (Some(1), 1));
+        assert_eq!(vint(&mut &[0x40, 0x02][..], 0, false).unwrap(), (Some(2), 2));
+        assert_eq!(vint(&mut &[0x1A, 0x45, 0xDF, 0xA3][..], 0, true).unwrap(), (Some(EBML), 4));
+        assert_eq!(vint(&mut &[0xFF][..], 0, false).unwrap(), (None, 1));
+        assert_eq!(vint(&mut &[0x01, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF][..], 0, false).unwrap(), (None, 8));
+        assert!(vint(&mut &[0x00][..], 0, false).is_err() && vint(&mut &[0x40][..], 0, false).is_err());
         assert_eq!((int(&[0xFF, 0xFE]), int(&[0x01]), uint(&[1, 0])), (-2, 1, 256));
     }
 
@@ -612,9 +696,61 @@ mod tests {
         // Header stripping of a few bytes is read; one far larger than a frame's header is refused
         let strip = |n: usize| el(&[0x62, 0x40], &el(&[0x50, 0x34], &[el(&[0x42, 0x54], &[3]), el(&[0x42, 0x55], &vec![7u8; n])].concat()));
         let small = strip(4);
-        assert_eq!(read_encodings(&small, 0..small.len()).unwrap(), [7; 4]);
+        assert_eq!(read_encodings(&mut &small[..], 0..small.len()).unwrap(), [7; 4]);
         let large = strip(300);
-        assert!(read_encodings(&large, 0..large.len()).is_err());
+        assert!(read_encodings(&mut &large[..], 0..large.len()).is_err());
         assert!(xiph_headers(&[2, 255]).is_none());
+    }
+
+    /// A file that counts the bytes read from it.
+    struct Counted(std::io::Cursor<Vec<u8>>, usize);
+
+    impl std::io::Read for Counted {
+        fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+            let n = std::io::Read::read(&mut self.0, into)?;
+            self.1 += n;
+            Ok(n)
+        }
+    }
+
+    impl std::io::Seek for Counted {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            std::io::Seek::seek(&mut self.0, to)
+        }
+    }
+
+    /// A file on disk reads as it does in memory, whole or cut short anywhere, laced blocks and clusters of unknown
+    /// size included.
+    #[test]
+    fn a_file_on_disk_reads_as_in_memory() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+        let mut count = 0;
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let bytes = std::fs::read(entry.path()).unwrap();
+            if !bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+                continue;
+            }
+            count += 1;
+            for len in [bytes.len(), bytes.len() / 2, bytes.len() / 3, 100, 5, 0] {
+                assert_eq!(read_from(std::io::Cursor::new(&bytes[..len.min(bytes.len())])), read(&bytes[..len.min(bytes.len())]), "{:?} at {len}", entry.path());
+            }
+        }
+        assert!(count > 3);
+    }
+
+    /// Large frames aren't read, only what's around them.
+    #[test]
+    fn a_file_on_disk_gives_where_its_frames_are_without_reading_them() {
+        let element = |id: &[u8], body: &[u8]| [id, &(0x0100_0000_0000_0000 | body.len() as u64).to_be_bytes()[..], body].concat();
+        let entry = [element(&[0xD7], &[1]), element(&[0x83], &[1]), element(&[0x86], b"V_VP8")].concat();
+        let tracks = element(&[0x16, 0x54, 0xAE, 0x6B], &element(&[0xAE], &entry));
+        let block = [&[0x81, 0, 0, 0x80][..], &vec![7; 1_000_000]].concat();
+        let cluster = element(&[0x1F, 0x43, 0xB6, 0x75], &[element(&[0xE7], &[0]), element(&[0xA3], &block), element(&[0xA3], &block)].concat());
+        let bytes = [element(&[0x1A, 0x45, 0xDF, 0xA3], &element(&[0x42, 0x82], b"webm")), element(&[0x18, 0x53, 0x80, 0x67], &[tracks, cluster].concat())].concat();
+        let mut file = Counted(std::io::Cursor::new(bytes.clone()), 0);
+        let found = read_from(&mut file).unwrap();
+        assert_eq!(found, read(&bytes).unwrap());
+        assert_eq!(found.frames.iter().map(|f| f.range.len()).collect::<Vec<_>>(), [1_000_000, 1_000_000]);
+        assert!(file.1 < 100_000, "{} bytes read", file.1);
     }
 }

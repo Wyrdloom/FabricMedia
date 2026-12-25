@@ -431,6 +431,8 @@ fn decoder_names(codec: VideoCodec) -> &'static [&'static str] {
 pub struct Video {
     context: Context,
     codec: VideoCodec,
+    /// Pictures tagged below this are given without their pixels.
+    skip: i64,
 }
 
 impl Video {
@@ -439,7 +441,7 @@ impl Video {
     }
 
     fn open_with(lib: &'static Lib, codec: VideoCodec, config: &[u8]) -> Result<Video, CodecError> {
-        Ok(Video { context: Context::open(lib, MEDIA_VIDEO, decoder_names(codec), codec.name(), config)?, codec })
+        Ok(Video { context: Context::open(lib, MEDIA_VIDEO, decoder_names(codec), codec.name(), config)?, codec, skip: i64::MIN })
     }
 
     pub fn decode(&mut self, data: &[u8], tag: i64) -> Result<Vec<Picture>, CodecError> {
@@ -456,11 +458,15 @@ impl Video {
         self.context.flush();
     }
 
+    pub fn skip_before(&mut self, tag: i64) {
+        self.skip = tag;
+    }
+
     fn pass(&mut self, data: Option<&[u8]>, tag: i64) -> Result<Vec<Picture>, CodecError> {
         let mut pictures = Vec::new();
         let mut unreadable = None;
-        let codec = self.codec;
-        let sent = self.context.send(data, tag, &mut |frame, context| match picture(frame, context) {
+        let (codec, skip) = (self.codec, self.skip);
+        let sent = self.context.send(data, tag, &mut |frame, context| match picture(frame, context, frame.pts >= skip) {
             Ok(p) => pictures.push(p),
             Err(why) => unreadable = Some(why),
         });
@@ -475,13 +481,16 @@ impl Video {
     }
 }
 
-/// A decoded frame as RGBA.
-fn picture(frame: &Frame, context: &Context) -> Result<Picture, String> {
+/// A decoded frame as RGBA, when it's `wanted`: else without its pixels.
+fn picture(frame: &Frame, context: &Context, wanted: bool) -> Result<Picture, String> {
     let name = context.format_name(frame.format, true);
     let (layout, depth, high_bits, full_by_name) = yuv::ffmpeg_format(&name).ok_or_else(|| format!("its pixel format ({name}) isn't one this draws"))?;
     let (width, height) = (usize::try_from(frame.width).unwrap_or(0), usize::try_from(frame.height).unwrap_or(0));
     if width == 0 || height == 0 {
         return Err(String::from("it has no size"));
+    }
+    if !wanted {
+        return Ok(Picture { tag: frame.pts, width: width as u32, height: height as u32, rgba: Vec::new() });
     }
     let bytes = if depth > 8 { 2 } else { 1 };
     let (chroma_width, chroma_height, planes) = match layout {
@@ -1158,6 +1167,20 @@ mod tests {
     /// A decoder that's busy every other packet (taking what it has first, then the packet again) takes every
     /// packet once; its NV12 pictures are read with the colours it says (BT.709, full range).
     #[test]
+    fn pictures_to_skip_come_without_their_pixels() {
+        let mut video = Video::open_with(&fake::LIB, VideoCodec::H264, &[]).unwrap();
+        video.skip_before(2);
+        let mut pictures = Vec::new();
+        for tag in 0..4 {
+            pictures.extend(video.decode(&[16 + 20 * tag as u8, 1, 2], tag).unwrap());
+        }
+        pictures.extend(video.finish().unwrap());
+        assert_eq!(pictures.iter().map(|p| (p.tag, p.rgba.is_empty())).collect::<Vec<_>>(), [(0, true), (1, true), (2, false), (3, false)]);
+        drop(video);
+        assert!(all_freed());
+    }
+
+    #[test]
     fn a_busy_decoder_takes_every_packet_once_and_says_its_colours() {
         let mut video = Video::open_with(&fake::LIB, VideoCodec::Hevc, &[]).unwrap();
         let mut pictures = Vec::new();
@@ -1227,7 +1250,7 @@ mod tests {
         assert!(samples(&frame, &context, 0).is_ok(), "the decoder says its channels when the setup doesn't");
         // (A picture in a pixel format it doesn't draw)
         frame.format = 2;
-        assert_eq!(picture(&frame, &context).err(), Some(String::from("its pixel format (rgb24) isn't one this draws")));
+        assert_eq!(picture(&frame, &context, true).err(), Some(String::from("its pixel format (rgb24) isn't one this draws")));
         drop(context);
         assert!(all_freed());
     }

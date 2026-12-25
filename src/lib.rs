@@ -67,6 +67,112 @@ pub fn decode_audio(bytes: &[u8]) -> Result<Audio, String> {
     decode_audio_in(bytes, &Codecs::computer())
 }
 
+/// [`decode_audio`], from a file on disk: of a file with video, only its sound is read, however large it is.
+pub fn decode_audio_file(file: std::fs::File) -> Result<Audio, String> {
+    decode_audio_file_in(file, &Codecs::computer())
+}
+
+/// [`decode_audio_file`], AAC by `codecs`.
+#[doc(hidden)]
+pub fn decode_audio_file_in(mut file: std::fs::File, codecs: &Codecs) -> Result<Audio, String> {
+    use std::io::{Read as _, Seek as _};
+    let start = start_of(&mut file)?;
+    if start.starts_with(b"DKIF") {
+        return Err(String::from(NO_SOUND));
+    }
+    #[cfg(feature = "mp4")]
+    if is_mp4(&start) {
+        let mut movie = fabric_mp4::read_from(&mut file).map_err(|e| e.to_string())?;
+        // (Its sound's bytes, one packet after another, and each placed there)
+        movie.tracks.retain(|t| t.kind == fabric_mp4::Kind::Audio);
+        movie.tracks.truncate(1);
+        let mut data = Vec::new();
+        if let Some(track) = movie.tracks.first_mut() {
+            let seconds = track.duration / u64::from(track.timescale.max(1));
+            let places: Vec<_> = track.samples.iter().map(|s| (s.offset, s.size as usize)).collect();
+            data = gathered(&mut file, &places, seconds)?;
+            let mut at = 0;
+            for s in &mut track.samples {
+                s.offset = at;
+                at += u64::from(s.size);
+            }
+        }
+        return mp4_audio(&data, &movie, codecs);
+    }
+    #[cfg(feature = "matroska")]
+    if start.starts_with(MATROSKA) {
+        let mut read = fabric_matroska::read_from(&mut file).map_err(|e| e.to_string())?;
+        let number = read.first(fabric_matroska::Kind::Audio).ok_or(NO_SOUND)?.number;
+        read.frames.retain(|f| f.track == number);
+        let seconds = read.frames.last().map_or(0, |f| f.time.max(0) as u64 / 1_000_000_000);
+        let places: Vec<_> = read.frames.iter().map(|f| (f.range.start as u64, f.range.len())).collect();
+        let data = gathered(&mut file, &places, seconds)?;
+        let mut at = 0;
+        for f in &mut read.frames {
+            let end = at + f.range.len();
+            f.range = at..end;
+            at = end;
+        }
+        return matroska_audio(&data, &read, codecs);
+    }
+    file.rewind().map_err(|e| e.to_string())?;
+    let mut bytes = Vec::new();
+    file.take(MOST_SOUND + 1).read_to_end(&mut bytes).map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > MOST_SOUND {
+        return Err(String::from("This sound file is too large to play."));
+    }
+    decode_audio_in(&bytes, codecs)
+}
+
+/// The most of a file's compressed sound read into memory.
+const MOST_SOUND: u64 = 1024 * 1024 * 1024;
+/// The longest a video's sound may be, in seconds: it's decoded whole, about 1.4 GB an hour of 48 kHz stereo.
+#[cfg(any(feature = "mp4", feature = "matroska"))]
+const LONGEST_SOUND: u64 = 4 * 60 * 60;
+
+/// The bytes of `file` at each of `places`, one after another, for `seconds` of sound. No more together than the file
+/// is long: a crafted table placing thousands of packets on the same megabyte is refused.
+#[cfg(any(feature = "mp4", feature = "matroska"))]
+fn gathered(file: &mut std::fs::File, places: &[(u64, usize)], seconds: u64) -> Result<Vec<u8>, String> {
+    use std::io::{Read as _, Seek as _, SeekFrom};
+    if seconds > LONGEST_SOUND {
+        return Err(format!("This file's sound is longer than the {} hours that can be played.", LONGEST_SOUND / 3600));
+    }
+    let len = file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    let total = places.iter().fold(0u64, |n, (_, size)| n.saturating_add(*size as u64));
+    if total > len.min(MOST_SOUND) {
+        return Err(String::from("This file's sound is damaged, or too large to play."));
+    }
+    let mut data = Vec::with_capacity(total as usize);
+    for &(at, size) in places {
+        file.seek(SeekFrom::Start(at)).map_err(|e| e.to_string())?;
+        let read = file.by_ref().take(size as u64).read_to_end(&mut data).map_err(|e| e.to_string())?;
+        if read != size {
+            return Err(String::from("This file's sound is cut off."));
+        }
+    }
+    Ok(data)
+}
+
+/// What a file starts with, which says its format.
+fn start_of(file: &mut std::fs::File) -> Result<Vec<u8>, String> {
+    use std::io::{Read as _, Seek as _};
+    file.rewind().map_err(|e| e.to_string())?;
+    let mut start = Vec::new();
+    file.take(16).read_to_end(&mut start).map_err(|e| e.to_string())?;
+    Ok(start)
+}
+
+/// Whether a file that starts with `bytes` is MP4 or QuickTime.
+#[cfg(feature = "mp4")]
+fn is_mp4(bytes: &[u8]) -> bool {
+    bytes.get(4..8).is_some_and(|b| b == b"ftyp" || b == b"moov")
+}
+
+/// What Matroska and WebM files start with.
+#[cfg(feature = "matroska")]
+const MATROSKA: &[u8] = &[0x1A, 0x45, 0xDF, 0xA3];
+
 /// Where the computer's own decoders (`system-codecs`) come from: the computer, or stand-ins in tests (Fabric Media's
 /// and an app's), which then need none installed.
 #[doc(hidden)]
@@ -156,93 +262,17 @@ pub fn decode_audio_in(bytes: &[u8], codecs: &Codecs) -> Result<Audio, String> {
         }
         return Err(String::from("This Ogg file's sound can't be played."));
     }
+    // (IVF holds only video)
+    if bytes.starts_with(b"DKIF") {
+        return Err(String::from(NO_SOUND));
+    }
     #[cfg(feature = "mp4")]
-    if bytes.get(4..8).is_some_and(|b| b == b"ftyp" || b == b"moov") {
-        let movie = fabric_mp4::read(bytes).map_err(|e| e.to_string())?;
-        let track = movie.first(fabric_mp4::Kind::Audio).ok_or(NO_SOUND)?;
-        #[cfg(feature = "flac")]
-        if let Some(native) = fabric_mp4::flac_stream(bytes, track) {
-            return fabric_flac::decode(&native).map(|a| Audio { sample_rate: a.sample_rate, channels: a.channels, samples: a.samples }).map_err(|e| e.to_string());
-        }
-        #[cfg(feature = "opus")]
-        if let Some(dops) = track.config_of(b"dOps") {
-            let head = opus_head_of_dops(dops).ok_or("The Opus track's setup is damaged.")?;
-            let frames = fabric_mp4::samples_data(bytes, track).ok_or("An Opus packet is cut off.")?;
-            // (The track's length, in 48 kHz samples, counts the pre-skip as a granule position does)
-            let end = (track.timescale == 48_000 && track.duration > 0).then_some(track.duration);
-            return opus_audio(&head, &frames, end);
-        }
-        #[cfg(feature = "mp3")]
-        {
-            let mpeg = &track.codec == b".mp3" || track.config_of(b"esds").and_then(fabric_mp4::es_descriptor).is_some_and(|es| matches!(es.object_type, 0x69 | 0x6B));
-            if mpeg {
-                // (Each sample's own bytes: a table placing them all on the same bytes is refused, not copied out)
-                let frames = fabric_mp4::samples_data(bytes, track).ok_or("An MP3 frame is cut off.")?.concat();
-                return mp3(&frames);
-            }
-        }
-        // AAC (MPEG-4's, and MPEG-2's three profiles), its delay and padding left off as its edit list says
-        #[cfg(feature = "system-codecs")]
-        if let Some(es) = track.config_of(b"esds").and_then(fabric_mp4::es_descriptor).filter(|es| matches!(es.object_type, 0x40 | 0x66..=0x68)) {
-            let frames = fabric_mp4::samples_data(bytes, track).ok_or("An AAC frame is cut off.")?;
-            let mut audio = aac(codecs, &es.specific, &frames)?;
-            let start = track.start as f64 / f64::from(track.timescale.max(1));
-            let length = track.shown.map(|shown| shown as f64 / f64::from(movie.timescale.max(1)));
-            trim(&mut audio, start, length);
-            return Ok(audio);
-        }
-        return Err(format!("This file's sound ({}) can't be played yet.", String::from_utf8_lossy(&track.codec).trim()));
+    if is_mp4(bytes) {
+        return mp4_audio(bytes, &fabric_mp4::read(bytes).map_err(|e| e.to_string())?, codecs);
     }
     #[cfg(feature = "matroska")]
-    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
-        let file = fabric_matroska::read(bytes).map_err(|e| e.to_string())?;
-        let track = file.first(fabric_matroska::Kind::Audio).ok_or(NO_SOUND)?;
-        let audio: Audio = match track.codec.as_str() {
-            #[cfg(feature = "flac")]
-            "A_FLAC" => {
-                let native = fabric_matroska::flac_stream(&file, bytes, track).ok_or("The FLAC track is damaged.")?;
-                fabric_flac::decode(&native).map(|a| Audio { sample_rate: a.sample_rate, channels: a.channels, samples: a.samples }).map_err(|e| e.to_string())?
-            }
-            #[cfg(feature = "vorbis")]
-            "A_VORBIS" => {
-                let mut packets = fabric_matroska::xiph_headers(&track.private).ok_or("The Vorbis track's headers are damaged.")?;
-                let frames = file.frames_of(track.number).map(|f| file.frame_data(bytes, f).ok_or("A Vorbis frame is cut off.")).collect::<Result<Vec<_>, _>>()?;
-                packets.extend(frames.iter().map(|f| f.as_ref()));
-                fabric_vorbis::decode_packets(&packets, None).map(|a| Audio { sample_rate: a.sample_rate, channels: a.channels, samples: a.samples }).map_err(|e| e.to_string())?
-            }
-            #[cfg(feature = "opus")]
-            "A_OPUS" => {
-                let frames = file.frames_of(track.number).map(|f| file.frame_data(bytes, f).ok_or("An Opus packet is cut off.")).collect::<Result<Vec<_>, _>>()?;
-                let data: Vec<&[u8]> = frames.iter().map(|f| f.as_ref()).collect();
-                opus_audio(&track.private, &data, None)?
-            }
-            #[cfg(feature = "mp3")]
-            "A_MPEG/L3" | "A_MPEG/L2" | "A_MPEG/L1" => {
-                let mut frames = Vec::new();
-                for f in file.frames_of(track.number) {
-                    frames.extend_from_slice(&file.frame_data(bytes, f).ok_or("An MP3 frame is cut off.")?);
-                }
-                mp3(&frames)?
-            }
-            #[cfg(feature = "system-codecs")]
-            codec if codec.starts_with("A_AAC") => {
-                let frames = file.frames_of(track.number).map(|f| file.frame_data(bytes, f).ok_or("An AAC frame is cut off.")).collect::<Result<Vec<_>, _>>()?;
-                let data: Vec<&[u8]> = frames.iter().map(|f| f.as_ref()).collect();
-                let setup = if track.private.is_empty() { matroska_aac_setup(codec, track.sample_rate, track.channels).ok_or("The AAC track's setup is missing.")? } else { track.private.clone() };
-                let mut audio = aac(codecs, &setup, &data)?;
-                // (Its encoder's delay, when the track says)
-                trim(&mut audio, track.codec_delay as f64 / 1e9, None);
-                audio
-            }
-            other => return Err(format!("This file's sound ({other}) can't be played yet.")),
-        };
-        // (Where the sound ends, marked by the last block's discard padding; never reached in a build that decodes no
-        // sound Matroska holds)
-        #[allow(unreachable_code)]
-        let mut audio = audio;
-        let padding = file.end_padding(track.number, f64::from(audio.sample_rate));
-        drop_from_end(&mut audio, padding);
-        return Ok(audio);
+    if bytes.starts_with(MATROSKA) {
+        return matroska_audio(bytes, &fabric_matroska::read(bytes).map_err(|e| e.to_string())?, codecs);
     }
     #[cfg(feature = "mp3")]
     if bytes.starts_with(b"ID3") || (bytes.len() > 1 && bytes[0] == 0xFF && bytes[1] & 0xE0 == 0xE0) {
@@ -251,6 +281,98 @@ pub fn decode_audio_in(bytes: &[u8], codecs: &Codecs) -> Result<Audio, String> {
     // (A build with no sound formats turned on reads nothing of it, and one without `system-codecs` asks none)
     let _ = (bytes, codecs);
     Err(String::from("This sound file's format can't be played."))
+}
+
+/// An MP4 file's first sound decoded, its packets where `movie` places them in `bytes`.
+#[cfg(feature = "mp4")]
+fn mp4_audio(bytes: &[u8], movie: &fabric_mp4::Movie, codecs: &Codecs) -> Result<Audio, String> {
+    let _ = (bytes, codecs);
+    let track = movie.first(fabric_mp4::Kind::Audio).ok_or(NO_SOUND)?;
+    #[cfg(feature = "flac")]
+    if let Some(native) = fabric_mp4::flac_stream(bytes, track) {
+        return fabric_flac::decode(&native).map(|a| Audio { sample_rate: a.sample_rate, channels: a.channels, samples: a.samples }).map_err(|e| e.to_string());
+    }
+    #[cfg(feature = "opus")]
+    if let Some(dops) = track.config_of(b"dOps") {
+        let head = opus_head_of_dops(dops).ok_or("The Opus track's setup is damaged.")?;
+        let frames = fabric_mp4::samples_data(bytes, track).ok_or("An Opus packet is cut off.")?;
+        // (The track's length, in 48 kHz samples, counts the pre-skip as a granule position does)
+        let end = (track.timescale == 48_000 && track.duration > 0).then_some(track.duration);
+        return opus_audio(&head, &frames, end);
+    }
+    #[cfg(feature = "mp3")]
+    {
+        let mpeg = &track.codec == b".mp3" || track.config_of(b"esds").and_then(fabric_mp4::es_descriptor).is_some_and(|es| matches!(es.object_type, 0x69 | 0x6B));
+        if mpeg {
+            // (Each sample's own bytes: a table placing them all on the same bytes is refused, not copied out)
+            let frames = fabric_mp4::samples_data(bytes, track).ok_or("An MP3 frame is cut off.")?.concat();
+            return mp3(&frames);
+        }
+    }
+    // AAC (MPEG-4's, and MPEG-2's three profiles), its delay and padding left off as its edit list says
+    #[cfg(feature = "system-codecs")]
+    if let Some(es) = track.config_of(b"esds").and_then(fabric_mp4::es_descriptor).filter(|es| matches!(es.object_type, 0x40 | 0x66..=0x68)) {
+        let frames = fabric_mp4::samples_data(bytes, track).ok_or("An AAC frame is cut off.")?;
+        let mut audio = aac(codecs, &es.specific, &frames)?;
+        let start = track.start as f64 / f64::from(track.timescale.max(1));
+        let length = track.shown.map(|shown| shown as f64 / f64::from(movie.timescale.max(1)));
+        trim(&mut audio, start, length);
+        return Ok(audio);
+    }
+    Err(format!("This file's sound ({}) can't be played yet.", String::from_utf8_lossy(&track.codec).trim()))
+}
+
+/// A Matroska file's first sound decoded, its packets where `file` places them in `bytes`.
+#[cfg(feature = "matroska")]
+fn matroska_audio(bytes: &[u8], file: &fabric_matroska::File, codecs: &Codecs) -> Result<Audio, String> {
+    let _ = (bytes, codecs);
+    let track = file.first(fabric_matroska::Kind::Audio).ok_or(NO_SOUND)?;
+    let audio: Audio = match track.codec.as_str() {
+        #[cfg(feature = "flac")]
+        "A_FLAC" => {
+            let native = fabric_matroska::flac_stream(file, bytes, track).ok_or("The FLAC track is damaged.")?;
+            fabric_flac::decode(&native).map(|a| Audio { sample_rate: a.sample_rate, channels: a.channels, samples: a.samples }).map_err(|e| e.to_string())?
+        }
+        #[cfg(feature = "vorbis")]
+        "A_VORBIS" => {
+            let mut packets = fabric_matroska::xiph_headers(&track.private).ok_or("The Vorbis track's headers are damaged.")?;
+            let frames = file.frames_of(track.number).map(|f| file.frame_data(bytes, f).ok_or("A Vorbis frame is cut off.")).collect::<Result<Vec<_>, _>>()?;
+            packets.extend(frames.iter().map(|f| f.as_ref()));
+            fabric_vorbis::decode_packets(&packets, None).map(|a| Audio { sample_rate: a.sample_rate, channels: a.channels, samples: a.samples }).map_err(|e| e.to_string())?
+        }
+        #[cfg(feature = "opus")]
+        "A_OPUS" => {
+            let frames = file.frames_of(track.number).map(|f| file.frame_data(bytes, f).ok_or("An Opus packet is cut off.")).collect::<Result<Vec<_>, _>>()?;
+            let data: Vec<&[u8]> = frames.iter().map(|f| f.as_ref()).collect();
+            opus_audio(&track.private, &data, None)?
+        }
+        #[cfg(feature = "mp3")]
+        "A_MPEG/L3" | "A_MPEG/L2" | "A_MPEG/L1" => {
+            let mut frames = Vec::new();
+            for f in file.frames_of(track.number) {
+                frames.extend_from_slice(&file.frame_data(bytes, f).ok_or("An MP3 frame is cut off.")?);
+            }
+            mp3(&frames)?
+        }
+        #[cfg(feature = "system-codecs")]
+        codec if codec.starts_with("A_AAC") => {
+            let frames = file.frames_of(track.number).map(|f| file.frame_data(bytes, f).ok_or("An AAC frame is cut off.")).collect::<Result<Vec<_>, _>>()?;
+            let data: Vec<&[u8]> = frames.iter().map(|f| f.as_ref()).collect();
+            let setup = if track.private.is_empty() { matroska_aac_setup(codec, track.sample_rate, track.channels).ok_or("The AAC track's setup is missing.")? } else { track.private.clone() };
+            let mut audio = aac(codecs, &setup, &data)?;
+            // (Its encoder's delay, when the track says)
+            trim(&mut audio, track.codec_delay as f64 / 1e9, None);
+            audio
+        }
+        other => return Err(format!("This file's sound ({other}) can't be played yet.")),
+    };
+    // (Where the sound ends, marked by the last block's discard padding; never reached in a build that decodes no
+    // sound Matroska holds)
+    #[allow(unreachable_code)]
+    let mut audio = audio;
+    let padding = file.end_padding(track.number, f64::from(audio.sample_rate));
+    drop_from_end(&mut audio, padding);
+    Ok(audio)
 }
 
 /// Leaves off the last `frames` frames of sound (all of it, when it has no more).
@@ -560,5 +682,31 @@ mod tests {
         assert!(decode_audio_in(&[0xFF, 0xF1, 0x50, 0x80, 0, 0x1F, 0xFC], &codecs).is_err());
         stand_in.refuse("AAC needs a decoder");
         assert_eq!(decode_audio_in(&fixture("aac.aac"), &codecs).unwrap_err(), "AAC needs a decoder");
+    }
+
+    /// A file's sound read from disk is what it is read whole; a file of only video says it has none.
+    #[test]
+    fn sound_on_disk_decodes_as_in_memory() {
+        let root = env!("CARGO_MANIFEST_DIR");
+        let mut decoded = 0;
+        for dir in ["FabricMatroska", "FabricMp4", "FabricMp3", "FabricOgg", "FabricVp8"] {
+            for entry in std::fs::read_dir(format!("{root}/{dir}/tests/fixtures")).unwrap().flatten() {
+                let name = entry.path();
+                if name.extension().is_none_or(|e| !["webm", "mkv", "mka", "mp4", "m4a", "mp3", "ogg", "opus", "ivf"].iter().any(|k| e == *k)) {
+                    continue;
+                }
+                #[cfg(feature = "system-codecs")]
+                let codecs = Codecs::stand_in(std::sync::Arc::new(stand_in::Decoders::default()));
+                #[cfg(not(feature = "system-codecs"))]
+                let codecs = Codecs::computer();
+                let whole = decode_audio_in(&std::fs::read(&name).unwrap(), &codecs);
+                assert!(decode_audio_file_in(std::fs::File::open(&name).unwrap(), &codecs) == whole, "{name:?}");
+                if name.extension().is_some_and(|e| e == "ivf") {
+                    assert_eq!(whole, Err(String::from(NO_SOUND)));
+                }
+                decoded += usize::from(whole.is_ok());
+            }
+        }
+        assert!(decoded > 5, "{decoded} decoded");
     }
 }

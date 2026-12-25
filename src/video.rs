@@ -5,10 +5,14 @@
 //! frames may be stored out of the order they're shown (B-frames).
 
 use crate::Codecs;
+use std::borrow::Cow;
 use std::collections::HashSet;
-use std::sync::Arc;
+use std::fs::File;
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::sync::{Arc, Mutex};
 
-/// One compressed frame: when it's shown, in seconds from the start, and whether decoding can start at it.
+/// One compressed frame: when it's shown, in seconds from the start, and whether decoding can start at it. Its bytes
+/// are empty when they're still in the file ([`Video::stored`]): [`Video::frame_data`] gives them either way.
 #[derive(Clone, Debug, PartialEq)]
 pub struct VideoFrame {
     pub time: f64,
@@ -40,9 +44,60 @@ pub struct Video {
     /// aren't.
     pub order: Vec<usize>,
     pub duration: f64,
+    /// Where its frames' bytes are, when they're read from a file as they're needed ([`read_video_file`]).
+    pub stored: Option<Stored>,
+}
+
+/// A video file on disk whose frames are read as they're needed, so one of any size plays in little memory.
+#[derive(Clone, Debug)]
+pub struct Stored {
+    file: Arc<Mutex<File>>,
+    /// Where each frame is in the file, and how long.
+    places: Arc<Vec<(u64, usize)>>,
+    /// What goes before each frame's bytes (Matroska's header stripping).
+    before: Vec<u8>,
+}
+
+impl PartialEq for Stored {
+    fn eq(&self, other: &Stored) -> bool {
+        Arc::ptr_eq(&self.file, &other.file) && self.places == other.places && self.before == other.before
+    }
+}
+
+/// The most one compressed frame is read from a file: far past any real one's, and a crafted file can't ask for more.
+const MOST_FRAME: usize = 256 * 1024 * 1024;
+
+impl Stored {
+    /// Frame `index`'s bytes; None when they can't be read (the file was cut short since).
+    fn read(&self, index: usize) -> Option<Vec<u8>> {
+        let &(at, size) = self.places.get(index)?;
+        if size > MOST_FRAME {
+            return None;
+        }
+        let mut file = self.file.lock().ok()?;
+        read_at(&mut file, at, size, &self.before)
+    }
+}
+
+/// `size` bytes of `file` at `at`, after `before`.
+pub(crate) fn read_at(file: &mut File, at: u64, size: usize, before: &[u8]) -> Option<Vec<u8>> {
+    let mut data = Vec::with_capacity(before.len() + size);
+    data.extend_from_slice(before);
+    file.seek(SeekFrom::Start(at)).ok()?;
+    let read = file.take(size as u64).read_to_end(&mut data).ok()?;
+    (read == size).then_some(data)
 }
 
 impl Video {
+    /// Frame `index`'s compressed bytes, read from its file when they're there; None when it has none, or they can't
+    /// be read.
+    pub fn frame_data(&self, index: usize) -> Option<Cow<'_, [u8]>> {
+        match &self.stored {
+            Some(stored) => stored.read(index).map(Cow::Owned),
+            None => self.frames.get(index).map(|f| Cow::Borrowed(f.data.as_slice())),
+        }
+    }
+
     /// The frame shown at `seconds`: the last whose time has come (the first shown, before it).
     pub fn index_at(&self, seconds: f64) -> Option<usize> {
         let frames = &self.frames;
@@ -129,7 +184,7 @@ fn checked(video: Video, codecs: &Codecs) -> Result<Video, String> {
     Ok(video)
 }
 
-/// The first video track of a WebM, Matroska or IVF file, when it's one this can decode (VP8). The error says why it
+/// The first video track of a WebM, Matroska, MP4 or IVF file, when it's one this can decode. The error says why it
 /// isn't.
 pub fn read_video(bytes: &[u8]) -> Result<Video, String> {
     read_video_in(bytes, &Codecs::computer())
@@ -139,63 +194,142 @@ pub fn read_video(bytes: &[u8]) -> Result<Video, String> {
 #[doc(hidden)]
 pub fn read_video_in(bytes: &[u8], codecs: &Codecs) -> Result<Video, String> {
     if bytes.starts_with(b"DKIF") {
-        // IVF: a 32-byte header (its codec, size and frame rate), then each frame's size and time before it
-        let u16_at = |at: usize| bytes.get(at..at + 2).map_or(0, |b| u16::from_le_bytes([b[0], b[1]]));
-        let u32_at = |at: usize| bytes.get(at..at + 4).map_or(0, |b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-        let name = String::from_utf8_lossy(bytes.get(8..12).ok_or("This IVF file is cut short.")?).to_string();
-        let codec = codec_named(&name).ok_or_else(|| format!("This video's format ({name}) can't be played yet."))?;
-        let header_len = usize::from(u16_at(6)).max(32);
-        let per = f64::from(u32_at(20).max(1)) / f64::from(u32_at(16).max(1));
-        let mut frames = Vec::new();
-        let mut at = header_len;
-        while let (Some(size), Some(time)) = (bytes.get(at..at + 4), bytes.get(at + 4..at + 12)) {
-            let size = u32::from_le_bytes([size[0], size[1], size[2], size[3]]) as usize;
-            let time = u64::from_le_bytes(time.try_into().unwrap_or_default());
-            let Some(data) = at.checked_add(12 + size).and_then(|end| bytes.get(at + 12..end)) else { break };
-            frames.push(VideoFrame { time: time as f64 * per, key: key_by_bytes(codec, data, frames.len()), data: data.to_vec() });
-            at += 12 + size;
+        let read = |at: u64, size: usize| usize::try_from(at).ok().and_then(|at| bytes.get(at..at.checked_add(size)?)).map(<[u8]>::to_vec);
+        let (mut video, places) = ivf(read, bytes.len() as u64)?;
+        for (frame, (at, size)) in video.frames.iter_mut().zip(places) {
+            frame.data = read(at, size).ok_or(CUT_OFF)?;
         }
-        let duration = frames.last().map_or(0.0, |f| f.time + per);
-        let order = order_of(&frames);
-        return checked(Video { codec, config: Vec::new(), width: u32::from(u16_at(12)), height: u32::from(u16_at(14)), frames, order, duration }, codecs);
+        return checked(video, codecs);
     }
     #[cfg(feature = "mp4")]
-    if bytes.get(4..8).is_some_and(|b| b == b"ftyp" || b == b"moov") {
+    if crate::is_mp4(bytes) {
         let movie = fabric_mp4::read(bytes).map_err(|e| e.to_string())?;
-        let track = movie.first(fabric_mp4::Kind::Video).ok_or("This file has no video.")?;
-        let name = String::from_utf8_lossy(&track.codec).to_string();
-        let codec = codec_named(&name).ok_or_else(|| format!("This video's format ({}) can't be played yet.", name.trim()))?;
-        let scale = f64::from(track.timescale.max(1));
-        // (Shown from where its edit list starts: B-frames' offset, which ffmpeg and others write there)
-        let start = track.start as f64;
+        let (mut video, track) = mp4(&movie)?;
         // (Each frame's own bytes: a table placing them all on the same bytes is refused, not copied out)
-        let data = fabric_mp4::samples_data(bytes, track).ok_or("A video frame is cut off.")?;
-        let frames: Vec<VideoFrame> = track.samples.iter().zip(data).map(|(s, data)| VideoFrame { time: (s.time as f64 + f64::from(s.composition) - start) / scale, key: s.sync, data: data.to_vec() }).collect();
-        let config = [b"av1C", b"avcC", b"hvcC"].iter().find_map(|kind| track.config_of(kind)).map(<[u8]>::to_vec).unwrap_or_default();
-        let duration = match track.shown {
-            Some(shown) => shown as f64 / f64::from(movie.timescale.max(1)),
-            None => (track.duration as f64 - start).max(0.0) / scale,
-        };
-        let order = order_of(&frames);
-        return checked(Video { codec, config, width: u32::from(track.width), height: u32::from(track.height), frames, order, duration }, codecs);
+        let data = fabric_mp4::samples_data(bytes, track).ok_or(CUT_OFF)?;
+        for (frame, data) in video.frames.iter_mut().zip(data) {
+            frame.data = data.to_vec();
+        }
+        return checked(video, codecs);
     }
     #[cfg(feature = "matroska")]
-    if bytes.starts_with(&[0x1A, 0x45, 0xDF, 0xA3]) {
+    if bytes.starts_with(crate::MATROSKA) {
         let file = fabric_matroska::read(bytes).map_err(|e| e.to_string())?;
-        let track = file.first(fabric_matroska::Kind::Video).ok_or("This file has no video.")?;
-        let codec = codec_named(&track.codec).ok_or_else(|| format!("This video's format ({}) can't be played yet.", track.codec))?;
-        let mut frames = Vec::new();
-        for f in file.frames_of(track.number) {
-            let data = file.frame_data(bytes, f).ok_or("A video frame is cut off.")?.into_owned();
-            frames.push(VideoFrame { time: f.time as f64 / 1e9, key: f.key, data });
+        let (mut video, track) = matroska(&file)?;
+        for (frame, f) in video.frames.iter_mut().zip(file.frames_of(track.number)) {
+            frame.data = file.frame_data(bytes, f).ok_or(CUT_OFF)?.into_owned();
         }
-        let step = track.default_duration.map_or(0.0, |d| d as f64 / 1e9);
-        let duration = file.duration.map(|d| d / 1e9).unwrap_or_else(|| frames.iter().map(|f| f.time).fold(0.0, f64::max) + step);
-        let order = order_of(&frames);
-        return checked(Video { codec, config: track.private.clone(), width: track.width as u32, height: track.height as u32, frames, order, duration }, codecs);
+        return checked(video, codecs);
     }
-    Err(String::from("This video's format can't be played yet."))
+    Err(String::from(NOT_PLAYED))
 }
+
+/// [`read_video`], from a file on disk, of any size: its frames are read from it as they're needed, never held in
+/// memory together, so the file is kept open while the video is.
+pub fn read_video_file(file: File) -> Result<Video, String> {
+    read_video_file_in(file, &Codecs::computer())
+}
+
+/// [`read_video_file`], H.264 and HEVC checked against `codecs`.
+#[doc(hidden)]
+pub fn read_video_file_in(mut file: File, codecs: &Codecs) -> Result<Video, String> {
+    let start = crate::start_of(&mut file)?;
+    let len = file.seek(SeekFrom::End(0)).map_err(|e| e.to_string())?;
+    let (mut video, places, before) = 'read: {
+        if start.starts_with(b"DKIF") {
+            let shared = Mutex::new(&mut file);
+            let (video, places) = ivf(|at, size| shared.lock().ok().and_then(|mut file| read_at(&mut file, at, size, &[])), len)?;
+            break 'read (video, places, Vec::new());
+        }
+        #[cfg(feature = "mp4")]
+        if crate::is_mp4(&start) {
+            let movie = fabric_mp4::read_from(&mut file).map_err(|e| e.to_string())?;
+            let (video, track) = mp4(&movie)?;
+            break 'read (video, track.samples.iter().map(|s| (s.offset, s.size as usize)).collect(), Vec::new());
+        }
+        #[cfg(feature = "matroska")]
+        if start.starts_with(crate::MATROSKA) {
+            let read = fabric_matroska::read_from(&mut file).map_err(|e| e.to_string())?;
+            let (video, track) = matroska(&read)?;
+            break 'read (video, read.frames_of(track.number).map(|f| (f.range.start as u64, f.range.len())).collect(), track.strip.clone());
+        }
+        return Err(String::from(NOT_PLAYED));
+    };
+    if places.iter().any(|&(at, size)| at.checked_add(size as u64).is_none_or(|end| end > len)) {
+        return Err(String::from(CUT_OFF));
+    }
+    video.stored = Some(Stored { file: Arc::new(Mutex::new(file)), places: Arc::new(places), before });
+    checked(video, codecs)
+}
+
+const CUT_OFF: &str = "A video frame is cut off.";
+const NOT_PLAYED: &str = "This video's format can't be played yet.";
+
+/// Where each frame is in its file, and how long.
+type Places = Vec<(u64, usize)>;
+
+/// An IVF file `len` long, its bytes given by `read`: its video, each frame's bytes left out, and where they are. A
+/// 32-byte header (its codec, size and frame rate), then each frame's size and time before it.
+fn ivf(read: impl Fn(u64, usize) -> Option<Vec<u8>>, len: u64) -> Result<(Video, Places), String> {
+    let header = read(0, 32).ok_or("This IVF file is cut short.")?;
+    let u16_at = |at: usize| u16::from_le_bytes([header[at], header[at + 1]]);
+    let u32_at = |at: usize| u32::from_le_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]]);
+    let name = String::from_utf8_lossy(&header[8..12]).to_string();
+    let codec = codec_named(&name).ok_or_else(|| format!("This video's format ({name}) can't be played yet."))?;
+    let per = f64::from(u32_at(20).max(1)) / f64::from(u32_at(16).max(1));
+    let (mut frames, mut places) = (Vec::new(), Vec::new());
+    let mut at = u64::from(u16_at(6)).max(32);
+    while let Some(head) = read(at, 12) {
+        let size = u32::from_le_bytes([head[0], head[1], head[2], head[3]]) as usize;
+        let time = u64::from_le_bytes(head[4..12].try_into().unwrap_or_default());
+        let start = at + 12;
+        if size as u64 > len - start {
+            break;
+        }
+        // (Its first byte says whether it's a key frame)
+        let first = read(start, size.min(1)).unwrap_or_default();
+        frames.push(VideoFrame { time: time as f64 * per, key: key_by_bytes(codec, &first, frames.len()), data: Vec::new() });
+        places.push((start, size));
+        at = start + size as u64;
+    }
+    let duration = frames.last().map_or(0.0, |f| f.time + per);
+    let order = order_of(&frames);
+    Ok((Video { codec, config: Vec::new(), width: u32::from(u16_at(12)), height: u32::from(u16_at(14)), frames, order, duration, stored: None }, places))
+}
+
+/// An MP4 file's first video, each frame's bytes left out (its track's samples, in order).
+#[cfg(feature = "mp4")]
+fn mp4(movie: &fabric_mp4::Movie) -> Result<(Video, &fabric_mp4::Track), String> {
+    let track = movie.first(fabric_mp4::Kind::Video).ok_or(NO_VIDEO)?;
+    let name = String::from_utf8_lossy(&track.codec).to_string();
+    let codec = codec_named(&name).ok_or_else(|| format!("This video's format ({}) can't be played yet.", name.trim()))?;
+    let scale = f64::from(track.timescale.max(1));
+    // (Shown from where its edit list starts: B-frames' offset, which ffmpeg and others write there)
+    let start = track.start as f64;
+    let frames: Vec<VideoFrame> = track.samples.iter().map(|s| VideoFrame { time: (s.time as f64 + f64::from(s.composition) - start) / scale, key: s.sync, data: Vec::new() }).collect();
+    let config = [b"av1C", b"avcC", b"hvcC"].iter().find_map(|kind| track.config_of(kind)).map(<[u8]>::to_vec).unwrap_or_default();
+    let duration = match track.shown {
+        Some(shown) => shown as f64 / f64::from(movie.timescale.max(1)),
+        None => (track.duration as f64 - start).max(0.0) / scale,
+    };
+    let order = order_of(&frames);
+    Ok((Video { codec, config, width: u32::from(track.width), height: u32::from(track.height), frames, order, duration, stored: None }, track))
+}
+
+/// A Matroska file's first video, each frame's bytes left out (its track's frames, in order).
+#[cfg(feature = "matroska")]
+fn matroska(file: &fabric_matroska::File) -> Result<(Video, &fabric_matroska::Track), String> {
+    let track = file.first(fabric_matroska::Kind::Video).ok_or(NO_VIDEO)?;
+    let codec = codec_named(&track.codec).ok_or_else(|| format!("This video's format ({}) can't be played yet.", track.codec))?;
+    let frames: Vec<VideoFrame> = file.frames_of(track.number).map(|f| VideoFrame { time: f.time as f64 / 1e9, key: f.key, data: Vec::new() }).collect();
+    let step = track.default_duration.map_or(0.0, |d| d as f64 / 1e9);
+    let duration = file.duration.map(|d| d / 1e9).unwrap_or_else(|| frames.iter().map(|f| f.time).fold(0.0, f64::max) + step);
+    let order = order_of(&frames);
+    Ok((Video { codec, config: track.private.clone(), width: track.width as u32, height: track.height as u32, frames, order, duration, stored: None }, track))
+}
+
+#[cfg(any(feature = "mp4", feature = "matroska"))]
+const NO_VIDEO: &str = "This file has no video.";
 
 /// A picture to show: its size and its pixels, RGBA.
 #[derive(Clone, Debug, PartialEq)]
@@ -256,18 +390,23 @@ impl Decoder {
     /// Decodes frame `index`, its place in the order shown `rank`, giving the pictures that came of it (the last it
     /// shows, for Fabric Media's own, by its index; any ready, for the computer's, by their ranks, which they're
     /// tagged with as Media Foundation may hand tags back in increasing order whatever frames they came with).
-    fn decode(&mut self, index: usize, rank: usize, frame: &[u8]) -> Vec<Decoded> {
+    /// Pictures whose ranks are below `wanted` aren't to be shown, so they come without their pixels: making those of a
+    /// large picture takes longer than decoding it does.
+    fn decode(&mut self, index: usize, rank: usize, wanted: usize, frame: &[u8]) -> Vec<Decoded> {
         match self {
             #[cfg(feature = "vp8")]
-            Decoder::Vp8(d) => d.decode(frame).ok().flatten().map(|p| (index, p.width, p.height, p.to_rgba())).into_iter().collect(),
+            Decoder::Vp8(d) => d.decode(frame).ok().flatten().map(|p| (index, p.width, p.height, if rank >= wanted { p.to_rgba() } else { Vec::new() })).into_iter().collect(),
             #[cfg(feature = "vp9")]
-            Decoder::Vp9(d) => d.decode(frame).ok().and_then(|mut list| list.pop()).map(|p| (index, p.width, p.height, p.to_rgba())).into_iter().collect(),
+            Decoder::Vp9(d) => d.decode(frame).ok().and_then(|mut list| list.pop()).map(|p| (index, p.width, p.height, if rank >= wanted { p.to_rgba() } else { Vec::new() })).into_iter().collect(),
             #[cfg(feature = "av1")]
-            Decoder::Av1(d) => d.decode(frame).ok().and_then(|mut list| list.pop()).map(|p| (index, p.width, p.height, p.to_rgba())).into_iter().collect(),
+            Decoder::Av1(d) => d.decode(frame).ok().and_then(|mut list| list.pop()).map(|p| (index, p.width, p.height, if rank >= wanted { p.to_rgba() } else { Vec::new() })).into_iter().collect(),
             #[cfg(feature = "system-codecs")]
-            Decoder::System(d) => system_pictures(d.decode(frame, rank as i64)),
+            Decoder::System(d) => {
+                d.skip_before(wanted as i64);
+                system_pictures(d.decode(frame, rank as i64))
+            }
             Decoder::None => {
-                let _ = (index, rank, frame);
+                let _ = (index, rank, wanted, frame);
                 Vec::new()
             }
         }
@@ -325,6 +464,9 @@ const DECODE_ON: usize = 90;
 /// to 16 back to put them in order, and FFmpeg as many more as it decodes at once on threads of its own (16 at most).
 const REORDER: usize = 64;
 
+/// How many frames before the one asked for have their pixels made, for the latest to show when it can't be decoded.
+const INSTEAD: usize = 3;
+
 impl Playback {
     pub fn new(video: Arc<Video>) -> Self {
         Playback::new_in(video, Codecs::computer())
@@ -377,6 +519,8 @@ impl Playback {
             }
         }
         let delays = self.decoder.delays();
+        // (A few before it too, to show the latest of when it can't be decoded)
+        let wanted = target_rank.saturating_sub(INSTEAD);
         let frames = self.video.frames.len();
         while !self.held.iter().any(|s| s.index == target) {
             let pictures = if self.next < frames {
@@ -388,7 +532,11 @@ impl Playback {
                 }
                 let index = self.next;
                 self.next += 1;
-                self.decoder.decode(index, rank(index), &self.video.frames[index].data)
+                // (One its file no longer has is passed over, as one that can't be decoded is)
+                match self.video.frame_data(index) {
+                    Some(data) => self.decoder.decode(index, rank(index), wanted, &data),
+                    None => Vec::new(),
+                }
             } else if delays && !self.ended {
                 self.ended = true;
                 self.decoder.finish()
@@ -398,7 +546,7 @@ impl Playback {
             // (A frame's picture once: after a damaged frame, FFmpeg may tag a later picture with a frame's tag again)
             for (tag, width, height, rgba) in pictures {
                 let index = if delays { self.video.order.get(tag).copied().unwrap_or(tag) } else { tag };
-                if index < frames && self.came.insert(index) {
+                if index < frames && self.came.insert(index) && !rgba.is_empty() {
                     self.held.push(Shown { index, width: width as u32, height: height as u32, rgba });
                 }
             }
@@ -409,7 +557,16 @@ impl Playback {
             }
         }
         // Its picture, or the latest before it in the order shown (one that couldn't be decoded is passed over)
-        let at = self.held.iter().enumerate().filter(|(_, s)| rank(s.index) <= target_rank).max_by_key(|(_, s)| rank(s.index)).map(|(at, _)| at)?;
+        let at = self.held.iter().enumerate().filter(|(_, s)| rank(s.index) <= target_rank).max_by_key(|(_, s)| rank(s.index)).map(|(at, _)| at);
+        let Some(at) = at else {
+            // None near it could be decoded: the latest before it that was, passed over without its pixels
+            let latest = self.came.iter().copied().filter(|&i| rank(i) < target_rank).max_by_key(|&i| rank(i))?;
+            if self.shown.as_ref().is_some_and(|s| s.index == latest) {
+                return None;
+            }
+            let time = self.video.frames.get(latest)?.time;
+            return self.frame_at(time);
+        };
         let shown = self.held.remove(at);
         let shown_rank = rank(shown.index);
         self.held.retain(|s| rank(s.index) > shown_rank);
@@ -476,7 +633,7 @@ mod tests {
     /// Every frame as the stream decodes straight through, as Playback should give it.
     fn straight_through(video: &Video) -> Vec<Option<Vec<u8>>> {
         let mut decoder = Decoder::new(video, &Codecs::computer());
-        video.frames.iter().enumerate().map(|(i, f)| decoder.decode(i, i, &f.data).pop().map(|(_, _, _, rgba)| rgba)).collect()
+        video.frames.iter().enumerate().map(|(i, f)| decoder.decode(i, i, 0, &f.data).pop().map(|(_, _, _, rgba)| rgba)).collect()
     }
 
     fn media(path: &str) -> Vec<u8> {
@@ -637,6 +794,85 @@ mod tests {
             // (A video whose decoder is missing plays nothing, rather than failing)
             let video = Arc::new(read_video_in(&fixture("h264_aac.mp4"), &stand_ins(Order::Shown)).unwrap());
             assert!(Playback::new_in(video, codecs).frame_at(0.0).is_none());
+        }
+    }
+
+    /// A video read from its file has the frames, times and size it has read whole, and plays the same, with none of
+    /// its frames' bytes held; and one cut short while it plays passes over the frames it lost.
+    #[test]
+    fn a_video_on_disk_plays_as_one_in_memory_without_holding_its_frames() {
+        for path in ["FabricVp8/tests/fixtures/inter.ivf", "FabricMatroska/tests/fixtures/vp9.webm", "FabricMp4/tests/fixtures/vp9.mp4", "FabricMp4/tests/fixtures/av1.mp4"] {
+            let whole = read_video(&media(path)).unwrap();
+            let file = File::open(format!("{}/{path}", env!("CARGO_MANIFEST_DIR"))).unwrap();
+            let stored = read_video_file(file).unwrap_or_else(|e| panic!("{path}: {e}"));
+            assert!(stored.stored.is_some() && stored.frames.iter().all(|f| f.data.is_empty()), "{path}: frames held");
+            assert_eq!((stored.codec, stored.width, stored.height, stored.duration, &stored.config, &stored.order), (whole.codec, whole.width, whole.height, whole.duration, &whole.config, &whole.order), "{path}");
+            assert_eq!(stored.frames.iter().map(|f| (f.time, f.key)).collect::<Vec<_>>(), whole.frames.iter().map(|f| (f.time, f.key)).collect::<Vec<_>>(), "{path}");
+            for (i, frame) in whole.frames.iter().enumerate() {
+                assert_eq!(stored.frame_data(i).as_deref(), Some(frame.data.as_slice()), "{path}: frame {i}");
+            }
+            let end = whole.duration;
+            let (mut a, mut b) = (Playback::new(Arc::new(stored)), Playback::new(Arc::new(whole)));
+            for time in [0.0, end, end / 2.0] {
+                assert!(a.frame_at(time) == b.frame_at(time), "{path} at {time}");
+            }
+        }
+        // Cut short while it's open: what's gone gives nothing, and the last picture there was is shown
+        let dir = std::env::temp_dir().join(format!("fabric-media-cut-{}", std::process::id()));
+        std::fs::write(&dir, fixture("inter.ivf")).unwrap();
+        let video = Arc::new(read_video_file(File::open(&dir).unwrap()).unwrap());
+        let places = video.stored.as_ref().unwrap().places.clone();
+        File::options().write(true).open(&dir).unwrap().set_len(places[2].0).unwrap();
+        assert!(video.frame_data(1).is_some() && video.frame_data(2).is_none());
+        assert_eq!(Playback::new(video.clone()).frame_at(video.duration).map(|s| s.index), Some(1));
+        // A file cut short before it's read, in the middle of its frames, is refused as one read whole is
+        let mp4 = media("FabricMp4/tests/fixtures/vp9.mp4");
+        std::fs::write(&dir, &mp4[..mp4.len() - 10]).unwrap();
+        assert_eq!(read_video_file(File::open(&dir).unwrap()).is_err(), read_video(&mp4[..mp4.len() - 10]).is_err());
+        std::fs::remove_file(&dir).unwrap();
+    }
+
+    /// Seeking makes the pixels of only the pictures it may show, not of every frame decoded on the way (249 of them
+    /// in a video with a key frame every 8 seconds); one passed over that way is still shown when it's asked for next.
+    #[cfg(feature = "system-codecs")]
+    #[test]
+    fn frames_decoded_on_the_way_to_another_have_no_pixels_made() {
+        use fabric_system_codecs::{CodecError, Decoders, Picture, Sound, VideoBackend, VideoCodec, VideoDecoder};
+        struct Counting(Arc<Mutex<Vec<i64>>>, i64);
+        impl VideoBackend for Counting {
+            fn decode(&mut self, frame: &[u8], tag: i64) -> Result<Vec<Picture>, CodecError> {
+                let rgba = if tag >= self.1 { frame.to_vec() } else { Vec::new() };
+                if !rgba.is_empty() {
+                    self.0.lock().unwrap().push(tag);
+                }
+                Ok(vec![Picture { tag, width: 1, height: 1, rgba }])
+            }
+            fn finish(&mut self) -> Result<Vec<Picture>, CodecError> {
+                Ok(Vec::new())
+            }
+            fn reset(&mut self) {}
+            fn skip_before(&mut self, tag: i64) {
+                self.1 = tag;
+            }
+        }
+        struct System(Arc<Mutex<Vec<i64>>>);
+        impl Decoders for System {
+            fn video(&self, _: VideoCodec, _: &[u8]) -> Result<VideoDecoder, CodecError> {
+                Ok(VideoDecoder::from_backend(Box::new(Counting(self.0.clone(), i64::MIN))))
+            }
+            fn aac(&self, _: &[u8], _: u16, _: &[&[u8]]) -> Result<Sound, CodecError> {
+                Err(CodecError::Decode(String::new()))
+            }
+        }
+        let made = Arc::new(Mutex::new(Vec::new()));
+        let frames = (0..200u8).map(|n| VideoFrame { time: f64::from(n), key: n == 0, data: vec![n, 1, 2, 3] }).collect();
+        let video = Video { codec: Codec::H264, config: Vec::new(), width: 1, height: 1, frames, order: Vec::new(), duration: 200.0, stored: None };
+        let mut playback = Playback::new_in(Arc::new(video), Codecs::stand_in(Arc::new(System(made.clone()))));
+        for (at, most) in [(150.0, 4), (100.0, 4), (101.0, 1), (199.0, 4)] {
+            made.lock().unwrap().clear();
+            let shown = playback.frame_at(at).unwrap_or_else(|| panic!("no picture at {at}"));
+            assert_eq!((shown.index, shown.rgba[0]), (at as usize, at as u8));
+            assert!(made.lock().unwrap().len() <= most, "at {at}: {:?}", made.lock().unwrap());
         }
     }
 }

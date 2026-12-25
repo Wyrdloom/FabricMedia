@@ -90,6 +90,21 @@ impl Coefficients {
         let level = |x: i64| (x >> 16).clamp(0, 255) as u8;
         [level(l + self.rv * v), level(l - self.gu * u - self.gv * v), level(l + self.bu * u), 255]
     }
+
+    /// A row of bytes with a chroma sample (U and V) to two pixels. As `rgba` works them out, in 32 bits, which 8-bit
+    /// samples' always fit.
+    fn pairs(&self, y_row: &[u8], chroma: impl Iterator<Item = (u8, u8)>, out: &mut [u8]) {
+        let [y_offset, y_scale, c_middle, rv, gu, gv, bu] = [self.y_offset, self.y_scale, self.c_middle, self.rv, self.gu, self.gv, self.bu].map(|v| v as i32);
+        let level = |x: i32| (x >> 16).clamp(0, 255) as u8;
+        for ((ys, out), (u, v)) in y_row.chunks(2).zip(out.chunks_mut(8)).zip(chroma) {
+            let (u, v) = (i32::from(u) - c_middle, i32::from(v) - c_middle);
+            let (red, green, blue) = (rv * v, gu * u + gv * v, bu * u);
+            for (y, pixel) in ys.iter().zip(out.as_chunks_mut::<4>().0) {
+                let l = y_scale * (i32::from(*y) - y_offset) + 32_768;
+                *pixel = [level(l + red), level(l - green), level(l + blue), 255];
+            }
+        }
+    }
 }
 
 /// The sample at `index` of a row (a byte, or two little-endian bytes), 0 past its end.
@@ -107,21 +122,78 @@ fn row(plane: &[u8], stride: usize, r: usize) -> &[u8] {
     plane.get(r * stride..).unwrap_or_default()
 }
 
+/// How many pixels a thread converts at least: a large picture is shared among a few, a small one isn't.
+const PIXELS_A_THREAD: usize = 500_000;
+
 /// The picture as RGBA, a row of `width` pixels after another.
 pub fn to_rgba(picture: &Yuv) -> Vec<u8> {
+    let row_bytes = picture.width * 4;
+    let mut out = vec![0; row_bytes * picture.height];
+    if out.is_empty() {
+        return out;
+    }
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(4).min(picture.width * picture.height / PIXELS_A_THREAD).max(1);
+    if threads == 1 {
+        rows_to_rgba(picture, 0, &mut out);
+        return out;
+    }
+    let rows = picture.height.div_ceil(threads);
+    std::thread::scope(|scope| {
+        let mut parts = out.chunks_mut(rows * row_bytes).enumerate();
+        let first = parts.next();
+        for (n, part) in parts {
+            scope.spawn(move || rows_to_rgba(picture, n * rows, part));
+        }
+        // (This thread does the first)
+        if let Some((_, part)) = first {
+            rows_to_rgba(picture, 0, part);
+        }
+    });
+    out
+}
+
+/// The picture's rows from `first` on, as many as `out` holds.
+fn rows_to_rgba(picture: &Yuv, first: usize, out: &mut [u8]) {
     let depth = picture.depth.clamp(8, 16);
     let c = Coefficients::new(picture.matrix, picture.full_range, depth);
     let wide = depth > 8;
-    let mut out = Vec::with_capacity(picture.width * picture.height * 4);
-    for r in 0..picture.height {
+    let half = picture.width.div_ceil(2);
+    for (n, out) in out.chunks_exact_mut(picture.width * 4).enumerate() {
+        let r = first + n;
         let y_row = row(picture.planes[0], picture.strides[0], r);
+        // Bytes with a chroma sample to two pixels (4:2:0, 4:2:2 and NV12, nearly every video) take a shorter way:
+        // each chroma sample's part worked out once, and no sample looked up by itself
+        if let Some(y_row) = y_row.get(..picture.width).filter(|_| !wide) {
+            match picture.layout {
+                Layout::Planar { x_shift: 1, y_shift } => {
+                    let at = |p: usize| row(picture.planes[p], picture.strides[p], r >> y_shift).get(..half);
+                    if let (Some(u), Some(v)) = (at(1), at(2)) {
+                        c.pairs(y_row, u.iter().zip(v).map(|(u, v)| (*u, *v)), out);
+                        continue;
+                    }
+                }
+                Layout::SemiPlanar => {
+                    if let Some(uv) = row(picture.planes[1], picture.strides[1], r >> 1).get(..half * 2) {
+                        c.pairs(y_row, uv.as_chunks::<2>().0.iter().map(|uv| (uv[0], uv[1])), out);
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+        let mut pixels = out.as_chunks_mut::<4>().0.iter_mut();
+        let mut put = |rgba: [u8; 4]| {
+            if let Some(pixel) = pixels.next() {
+                *pixel = rgba;
+            }
+        };
         match picture.layout {
             Layout::Planar { x_shift, y_shift } => {
                 let (u_row, v_row) = (row(picture.planes[1], picture.strides[1], r >> y_shift), row(picture.planes[2], picture.strides[2], r >> y_shift));
                 for x in 0..picture.width {
                     let cx = x >> x_shift;
                     let y = sample(y_row, x, wide, picture.high_bits, depth);
-                    out.extend(c.rgba(y, sample(u_row, cx, wide, picture.high_bits, depth), sample(v_row, cx, wide, picture.high_bits, depth)));
+                    put(c.rgba(y, sample(u_row, cx, wide, picture.high_bits, depth), sample(v_row, cx, wide, picture.high_bits, depth)));
                 }
             }
             Layout::SemiPlanar => {
@@ -129,17 +201,16 @@ pub fn to_rgba(picture: &Yuv) -> Vec<u8> {
                 for x in 0..picture.width {
                     let cx = (x >> 1) * 2;
                     let y = sample(y_row, x, wide, picture.high_bits, depth);
-                    out.extend(c.rgba(y, sample(uv_row, cx, wide, picture.high_bits, depth), sample(uv_row, cx + 1, wide, picture.high_bits, depth)));
+                    put(c.rgba(y, sample(uv_row, cx, wide, picture.high_bits, depth), sample(uv_row, cx + 1, wide, picture.high_bits, depth)));
                 }
             }
             Layout::Gray => {
                 for x in 0..picture.width {
-                    out.extend(c.rgba(sample(y_row, x, wide, picture.high_bits, depth), c.c_middle, c.c_middle));
+                    put(c.rgba(sample(y_row, x, wide, picture.high_bits, depth), c.c_middle, c.c_middle));
                 }
             }
         }
     }
-    out
 }
 
 /// FFmpeg's name for a pixel format as its layout, its depth, whether its samples sit in the high bits, and whether
@@ -216,6 +287,32 @@ mod tests {
         // Planes shorter than the picture give black rather than reading past them
         let short = Yuv { planes: [&y[..3], &u[..1], &v[..1]], ..planar };
         assert_eq!(to_rgba(&short).len(), rgba.len());
+    }
+
+    /// Large pictures (shared among threads) and small, odd sizes included, in every layout with a chroma sample to
+    /// two pixels, are what each pixel's own samples give.
+    #[test]
+    fn every_pixel_is_its_own_samples_however_its_converted() {
+        for (width, height) in [(1usize, 1usize), (7, 5), (1301, 1203)] {
+            let plane = |seed: usize, len: usize| (0..len).map(|i| ((i * 31 + i / 97 * 7 + seed) % 256) as u8).collect::<Vec<_>>();
+            let half = width.div_ceil(2);
+            let (y, u, v) = (plane(3, width * height), plane(50, half * height), plane(120, half * height));
+            let uv: Vec<u8> = u.iter().zip(&v).flat_map(|(u, v)| [*u, *v]).collect();
+            for (matrix, full_range) in [(Matrix::Bt601, false), (Matrix::Bt709, true), (Matrix::Bt2020, false)] {
+                let c = Coefficients::new(matrix, full_range, 8);
+                let planar = |y_shift| Yuv { width, height, layout: Layout::Planar { x_shift: 1, y_shift }, depth: 8, high_bits: false, planes: [&y, &u, &v], strides: [width, half, half], matrix, full_range };
+                let nv12 = Yuv { layout: Layout::SemiPlanar, planes: [&y, &uv, &[]], strides: [width, half * 2, 0], ..planar(1) };
+                for (picture, y_shift) in [(planar(1), 1), (planar(0), 0), (nv12, 1)] {
+                    let expected: Vec<u8> = (0..width * height)
+                        .flat_map(|i| {
+                            let chroma = ((i / width) >> y_shift) * half + i % width / 2;
+                            c.rgba(i64::from(y[i]), i64::from(u[chroma]), i64::from(v[chroma]))
+                        })
+                        .collect();
+                    assert!(to_rgba(&picture) == expected, "{width} by {height}, {:?}, {matrix:?}", picture.layout);
+                }
+            }
+        }
     }
 
     #[test]

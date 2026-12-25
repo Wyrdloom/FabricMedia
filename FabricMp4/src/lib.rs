@@ -7,6 +7,7 @@
 //! [`Mp4Writer`] writes them too: H.264 video and AAC sound, as a recorder makes them.
 
 use std::fmt;
+use std::io::{Seek, SeekFrom};
 
 mod writer;
 pub use writer::{AudioTrack, Colour, Mp4Writer, VideoTrack};
@@ -217,7 +218,55 @@ fn take_room(room: &mut u64, count: usize, size: u32) -> Result<()> {
 
 /// Reads an MP4 or QuickTime file's tracks.
 pub fn read(data: &[u8]) -> Result<Movie> {
-    let top = atoms(data).map_err(|_| Mp4Error::NotMp4)?;
+    movie(&atoms(data).map_err(|_| Mp4Error::NotMp4)?, data.len() as u64)
+}
+
+/// The most of a file's index (its `moov` and `moof` boxes) [`read_from`] keeps: ten hours of video and sound take a
+/// few tens of megabytes.
+const MOST_INDEX: u64 = 512 * 1024 * 1024;
+
+/// [`read`], from a file on disk, of any size: only its index is read, never the sound and pictures it places, which
+/// each sample's `offset` and `size` say where to find.
+pub fn read_from(file: &mut (impl std::io::Read + Seek)) -> Result<Movie> {
+    let unread = |_| Mp4Error::Corrupt("it couldn't be read");
+    let len = file.seek(SeekFrom::End(0)).map_err(unread)?;
+    let mut kept: Vec<([u8; 4], Vec<u8>, u64)> = Vec::new();
+    let (mut at, mut index) = (0u64, 0u64);
+    while len - at >= 8 {
+        file.seek(SeekFrom::Start(at)).map_err(unread)?;
+        let mut head = [0; 8];
+        file.read_exact(&mut head).map_err(unread)?;
+        let kind = [head[4], head[5], head[6], head[7]];
+        let (header, size) = match u32::from_be_bytes([head[0], head[1], head[2], head[3]]) {
+            0 => (8, len - at),
+            1 => {
+                let mut large = [0; 8];
+                file.read_exact(&mut large).map_err(|_| Mp4Error::NotMp4)?;
+                (16, u64::from_be_bytes(large))
+            }
+            n => (8, u64::from(n)),
+        };
+        if size < header || size > len - at {
+            return Err(Mp4Error::NotMp4);
+        }
+        let mut body = Vec::new();
+        if [b"ftyp", b"moov", b"moof"].contains(&&kind) {
+            index += size;
+            if index > MOST_INDEX {
+                return Err(Mp4Error::Corrupt("its index is too large"));
+            }
+            body = vec![0; (size - header) as usize];
+            file.read_exact(&mut body).map_err(unread)?;
+        }
+        kept.push((kind, body, at));
+        at += size;
+    }
+    let top = kept.iter().map(|(kind, body, at)| Ok(Atom { kind: *kind, body, at: usize::try_from(*at).map_err(|_| Mp4Error::Corrupt("a box is too large"))? })).collect::<Result<Vec<_>>>()?;
+    movie(&top, len)
+}
+
+/// The tracks of a file `len` long, from its top-level boxes.
+fn movie(top: &[Atom<'_>], len: u64) -> Result<Movie> {
     let known: [&[u8; 4]; 10] = [b"ftyp", b"moov", b"mdat", b"free", b"skip", b"wide", b"pnot", b"uuid", b"styp", b"sidx"];
     if top.first().is_none_or(|a| !known.contains(&&a.kind)) {
         return Err(Mp4Error::NotMp4);
@@ -234,7 +283,7 @@ pub fn read(data: &[u8]) -> Result<Movie> {
         duration = if v == 1 { r.u64()? } else { u64::from(r.u32()?) };
     }
     let mut tracks = Vec::new();
-    let mut room = data.len() as u64;
+    let mut room = len;
     for trak in atoms(moov)?.into_iter().filter(|a| &a.kind == b"trak") {
         if let Some(track) = read_track(trak.body, &mut room)? {
             tracks.push(track);
@@ -913,5 +962,51 @@ mod tests {
         moov.extend(atom(b"moov", &atom(b"trak", &[])));
         moov.truncate(moov.len() - 2);
         assert!(read(&moov).is_err());
+    }
+
+    /// A file that counts the bytes read from it.
+    struct Counted(std::io::Cursor<Vec<u8>>, usize);
+
+    impl std::io::Read for Counted {
+        fn read(&mut self, into: &mut [u8]) -> std::io::Result<usize> {
+            let n = std::io::Read::read(&mut self.0, into)?;
+            self.1 += n;
+            Ok(n)
+        }
+    }
+
+    impl std::io::Seek for Counted {
+        fn seek(&mut self, to: std::io::SeekFrom) -> std::io::Result<u64> {
+            std::io::Seek::seek(&mut self.0, to)
+        }
+    }
+
+    /// A file on disk reads as it does in memory, whole, cut short, fragmented or not; and its sound and pictures
+    /// aren't read, only where they are.
+    #[test]
+    fn a_file_on_disk_reads_as_in_memory_without_its_samples() {
+        let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures");
+        let mut count = 0;
+        for entry in std::fs::read_dir(dir).unwrap().flatten() {
+            let bytes = std::fs::read(entry.path()).unwrap();
+            if bytes.get(4..8) != Some(b"ftyp") {
+                continue;
+            }
+            count += 1;
+            for len in [bytes.len(), bytes.len() / 2, 100, 9, 0] {
+                let part = &bytes[..len.min(bytes.len())];
+                assert_eq!(read_from(&mut std::io::Cursor::new(part)), read(part), "{:?} at {len}", entry.path());
+            }
+            let mut file = Counted(std::io::Cursor::new(bytes.clone()), 0);
+            read_from(&mut file).unwrap();
+            let samples: usize = atoms(&bytes).unwrap().iter().filter(|a| &a.kind == b"mdat").map(|a| a.body.len()).sum();
+            assert!(samples > 0 && file.1 <= bytes.len() - samples + 8, "{:?}: {} of {} bytes read", entry.path(), file.1, bytes.len());
+        }
+        assert!(count > 1);
+        // A box with a 64-bit size, as a file past 4 GB has
+        let mut large = std::fs::read(format!("{dir}/vp9.mp4")).unwrap();
+        large.extend([&1u32.to_be_bytes()[..], b"mdat", &20u64.to_be_bytes(), &[0; 4]].concat());
+        assert_eq!(read_from(&mut std::io::Cursor::new(&large)), read(&large));
+        assert!(read(&large).is_ok());
     }
 }
